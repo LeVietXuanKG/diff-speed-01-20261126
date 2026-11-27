@@ -142,6 +142,7 @@ const OP = {
   rem_u: (b) => b.push(0x70),
   and: (b) => b.push(0x71),
   or: (b) => b.push(0x72),
+  xor: (b) => b.push(0x73),
   shl: (b) => b.push(0x74),
   shr_u: (b) => b.push(0x76),
   ctz64: (b) => b.push(0x7a),
@@ -158,6 +159,7 @@ const OP = {
   mcopy: (b) => b.push(0xfc, 0x0a, 0x00, 0x00),
   mfill: (b) => b.push(0xfc, 0x0b, 0x00),
   v128_load: (b, off = 0) => { b.push(0xfd, 0x00, 0x00); uleb(b, off); },
+  v128_store: (b, off = 0) => { b.push(0xfd, 0x0b, 0x00); uleb(b, off); },
   i8x16_splat: (b) => b.push(0xfd, 0x0f),
   i8x16_eq: (b) => b.push(0xfd, 0x23),
   v128_and: (b) => b.push(0xfd, 0x4e),
@@ -198,8 +200,9 @@ function buildWasmBytes() {
   const F_SCAN_INTERN_B = 12;
   const F_LIS_KADANE = 13;
   const F_SOLVE_GAPS = 14;
-  const F_EMIT_PATCH = 15;
-  const F_PROC = 16;
+  const F_EMIT_RANGE = 15;
+  const F_EMIT_PATCH = 16;
+  const F_PROC = 17;
 
   const types = [
     [[I32, I32], []],                       // 0
@@ -208,6 +211,7 @@ function buildWasmBytes() {
     [[I32, I32], [I32]],                    // 3
     [[I32, I32, I32, I32], [I32]],          // 4
     [[I32, I32, I32], []],                  // 5
+    [[I32, I32, I32, I32, I32], []],        // 6: emitRange(opByte, offTable, startIdx, endIdx, lastLine)
   ];
   const funcTypeIdx = [
     1, // 1: memEq
@@ -224,8 +228,9 @@ function buildWasmBytes() {
     1, // 12: scanNewAndSpanSyncB(p, end, oldN) -> nextPos
     1, // 13: runLisKadane(pre, endA, endB) -> numRuns
     4, // 14: solveGaps(pre, endA, endB, numRuns) -> err
-    5, // 15: emitPatch(oldN, newM, isFirst)
-    1, // 16: processCase(inPos, inEnd, isFirst)
+    6, // 15: emitRange(opByte, offTable, startIdx, endIdx, lastLine)
+    5, // 16: emitPatch(oldN, newM, isFirst)
+    1, // 17: processCase(inPos, inEnd, isFirst)
   ];
 
   const LIT_BASE = 0x0100;
@@ -907,6 +912,7 @@ function buildWasmBytes() {
     OP.i32(b, 1); OP.set(b, 11);
     OP.end(b);
     OP.i32(b, REG_GEN); OP.get(b, 11); OP.st32(b);
+    OP.get(b, 11); OP.i32(b, 24); OP.shl(b); OP.set(b, 11); // gen24 = gen8 << 24 (zero-shift HT tags!)
     OP.i32(b, 1); OP.set(b, 12);
 
     OP.i32(b, 0); OP.set(b, 2);
@@ -954,27 +960,25 @@ function buildWasmBytes() {
     OP.if_(b); OP.i32(b, -2); OP.ret(b); OP.end(b);
     OP.get(b, 3); OP.i32(b, 4); OP.add(b); OP.tee(b, 3); OP.get(b, 6); OP.st32(b);
     emitHash64(b, 5, 7, 22);
-    OP.get(b, 22); OP.wrap32(b); OP.i32(b, 0xffff); OP.and(b); OP.set(b, 13);
-    OP.get(b, 11); OP.i32(b, 8); OP.shl(b);
-    OP.get(b, 22); OP.i64(b, 16n); OP.shr64_u(b); OP.wrap32(b); OP.i32(b, 0xff); OP.and(b);
-    OP.or(b); OP.set(b, 14);
+    OP.get(b, 22); OP.wrap32(b); OP.tee(b, 19);
+    OP.i32(b, 0xffff); OP.and(b); OP.set(b, 13);
+    OP.get(b, 11); OP.get(b, 19); OP.i32(b, 0x00ff0000); OP.and(b); OP.or(b); OP.set(b, 14);
     OP.block(b); OP.loop(b);
     OP.i32(b, HT_BASE); OP.get(b, 13); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.tee(b, 15);
     OP.ld32(b); OP.tee(b, 16);
-    OP.i32(b, 24); OP.shr_u(b); OP.get(b, 11); OP.ne(b);
+    OP.get(b, 11); OP.xor(b); OP.i32(b, 0x01000000); OP.ge_u(b);
     OP.if_(b);
     OP.get(b, 12); OP.i32(b, MAX_IDS); OP.ge_u(b);
     OP.if_(b); OP.i32(b, -2); OP.ret(b); OP.end(b);
     OP.get(b, 12); OP.set(b, 17);
     OP.get(b, 12); OP.i32(b, 1); OP.add(b); OP.set(b, 12);
-    OP.get(b, 15); OP.get(b, 14); OP.i32(b, 16); OP.shl(b); OP.get(b, 17); OP.or(b); OP.st32(b);
+    OP.get(b, 15); OP.get(b, 14); OP.get(b, 17); OP.or(b); OP.st32(b);
     OP.i32(b, ID_FLAGS); OP.get(b, 17); OP.add(b); OP.i32(b, 0x01); OP.st8(b);
     OP.i32(b, ID_POS_A); OP.get(b, 17); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.get(b, 2); OP.st16(b);
     OP.br(b, 2);
     OP.end(b);
-    OP.get(b, 16); OP.i32(b, 16); OP.shr_u(b); OP.get(b, 14); OP.eq(b);
+    OP.get(b, 16); OP.get(b, 14); OP.xor(b); OP.tee(b, 17); OP.i32(b, 0x10000); OP.lt_u(b);
     OP.if_(b);
-    OP.get(b, 16); OP.i32(b, 0xffff); OP.and(b); OP.set(b, 17);
     OP.i32(b, OLD_OFF); OP.i32(b, ID_POS_A); OP.get(b, 17); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.ld16u(b); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.tee(b, 19);
     OP.ld32(b, 4); OP.get(b, 19); OP.ld32(b, 0); OP.tee(b, 18); OP.sub(b); OP.get(b, 7); OP.eq(b);
     OP.if_(b);
@@ -1143,17 +1147,18 @@ function buildWasmBytes() {
     OP.br(b, 0);
     OP.end(b); OP.end(b);
 
-    // Pointer-incremented bulk copy with loop-invariant delta = p - aOff + 100% branchless ID_FLAGS!
-    OP.get(b, 0); OP.get(b, 10); OP.sub(b); OP.set(b, 19); // delta = p - aOff (local 19 free in FP1!)
-    OP.get(b, 10); OP.get(b, 12); OP.add(b); OP.set(b, 13);
+    // Streamlined Span-Sync commit loop: zero aOff/predA/moved/MAX_LINES updates per line!
+    OP.get(b, 0); OP.get(b, 10); OP.sub(b); OP.set(b, 19); // delta = p - aOff
+    OP.get(b, 10); OP.get(b, 12); OP.add(b); OP.set(b, 13); // aLimBytes
+    OP.get(b, 4); OP.i32(b, MAX_LINES); OP.get(b, 3); OP.sub(b); OP.add(b); OP.tee(b, 11);
+    OP.get(b, 5); OP.gt_u(b); OP.if_(b); OP.get(b, 5); OP.set(b, 11); OP.end(b);
+    OP.i32(b, OLD_OFF); OP.get(b, 11); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.set(b, 10); // aOffEndPtr
     OP.i32(b, ARR_A); OP.get(b, 4); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.set(b, 15);
-    OP.i32(b, 0); OP.set(b, 17);
+    OP.get(b, 3); OP.set(b, 17); // jStart
     OP.block(b); OP.loop(b);
-    OP.get(b, 4); OP.get(b, 5); OP.ge_u(b); OP.br_if(b, 1);
+    OP.get(b, 9); OP.get(b, 10); OP.ge_u(b); OP.br_if(b, 1);
     OP.get(b, 9); OP.ld32(b, 4); OP.tee(b, 18);
     OP.get(b, 13); OP.gt_u(b); OP.br_if(b, 1);
-    OP.get(b, 3); OP.i32(b, MAX_LINES); OP.ge_u(b);
-    OP.if_(b); OP.i32(b, -2); OP.ret(b); OP.end(b);
     OP.get(b, 7); OP.i32(b, 4); OP.add(b); OP.tee(b, 7); OP.get(b, 18); OP.get(b, 19); OP.add(b); OP.st32(b);
     OP.get(b, 15); OP.ld16u(b); OP.set(b, 14);
     OP.get(b, 8); OP.get(b, 14); OP.st16(b);
@@ -1162,16 +1167,18 @@ function buildWasmBytes() {
     OP.get(b, 11); OP.ld8u(b); OP.tee(b, 16);
     OP.get(b, 16); OP.i32(b, 0x10); OP.and(b); OP.i32(b, 1); OP.shl(b); OP.or(b); OP.i32(b, 0x10); OP.or(b);
     OP.st8(b);
-    OP.get(b, 18); OP.set(b, 10);
     OP.get(b, 9); OP.i32(b, 4); OP.add(b); OP.set(b, 9);
     OP.get(b, 15); OP.i32(b, 2); OP.add(b); OP.set(b, 15);
     OP.get(b, 8); OP.i32(b, 2); OP.add(b); OP.set(b, 8);
-    OP.get(b, 4); OP.i32(b, 1); OP.add(b); OP.set(b, 4);
     OP.get(b, 3); OP.i32(b, 1); OP.add(b); OP.set(b, 3);
-    OP.i32(b, 1); OP.set(b, 17);
     OP.br(b, 0);
     OP.end(b); OP.end(b);
-    OP.get(b, 17); OP.if_(b); OP.get(b, 10); OP.get(b, 19); OP.add(b); OP.set(b, 0); OP.br(b, 4); OP.end(b);
+    OP.get(b, 3); OP.get(b, 17); OP.ne(b);
+    OP.if_(b);
+    OP.get(b, 9); OP.i32(b, OLD_OFF); OP.sub(b); OP.i32(b, 2); OP.shr_u(b); OP.set(b, 4);
+    OP.get(b, 9); OP.ld32(b, 0); OP.get(b, 19); OP.add(b); OP.set(b, 0);
+    OP.br(b, 4);
+    OP.end(b);
     OP.end(b);
     OP.end(b);
     OP.end(b);
@@ -1702,43 +1709,79 @@ function buildWasmBytes() {
     funcs.push(encodeFunc(new Array(7).fill(I32), b));
   }
 
-  // 15: emitPatch(oldN=0, newM=1, isFirst=2) -> void
+  // 15: emitRange(opByte=0, offTable=1, startIdx=2, endIdx=3, lastLine=4) -> void
+  // Single shared SIMD128 overlapping <=64B fast copy (1-4 movdqu instructions, ZERO mcopy C-stub calls on 95%+ of lines!)
+  // Locals: 5=outPos, 6=offPtr, 7=curOff, 8=nextOff, 9=len
   {
     const b = [];
-    const emitFastLine = (opByte, offTable, lastLineParam, idxExpr) => {
-      idxExpr(); OP.tee(b, 22);
-      OP.i32(b, 2); OP.shl(b); OP.i32(b, offTable); OP.add(b); OP.tee(b, 17);
-      OP.ld32(b, 0); OP.set(b, 18);
-      OP.get(b, 17); OP.ld32(b, 4); OP.get(b, 18); OP.sub(b); OP.set(b, 20);
-      OP.get(b, 21); OP.get(b, 20); OP.add(b); OP.i32(b, OUT_BASE + OUT_CAP - 16); OP.gt_u(b);
-      OP.if_(b);
-      OP.i32(b, REG_OUT_POS); OP.get(b, 21); OP.st32(b);
-      OP.i32(b, opByte); OP.get(b, 18); OP.get(b, 20); OP.call(b, F_WLINE);
-      OP.i32(b, REG_OUT_POS); OP.ld32(b); OP.set(b, 21);
-      OP.else_(b);
-      OP.get(b, 21); OP.i32(b, opByte); OP.st8(b);
-      OP.get(b, 21); OP.i32(b, 1); OP.add(b); OP.tee(b, 21);
-      OP.get(b, 18); OP.get(b, 20); OP.mcopy(b);
-      OP.get(b, 21); OP.get(b, 20); OP.add(b); OP.set(b, 21);
-      OP.get(b, 22); OP.i32(b, 1); OP.add(b); OP.get(b, lastLineParam); OP.eq(b);
-      OP.if_(b);
-      OP.get(b, 20); OP.i32(b, 2); OP.lt_u(b);
-      OP.if_(b);
-      OP.get(b, 21); OP.i32(b, OFF_BARE); OP.ld32(b, 0, 0); OP.st32(b, 0, 0);
-      OP.get(b, 21); OP.i32(b, OFF_BARE); OP.ld8u(b, 4); OP.st8(b, 4);
-      OP.get(b, 21); OP.i32(b, 5); OP.add(b); OP.set(b, 21);
-      OP.else_(b);
-      OP.get(b, 18); OP.get(b, 20); OP.add(b); OP.i32(b, 2); OP.sub(b); OP.ld16u(b); OP.i32(b, 0x6e5c); OP.ne(b);
-      OP.if_(b);
-      OP.get(b, 21); OP.i32(b, OFF_BARE); OP.ld32(b, 0, 0); OP.st32(b, 0, 0);
-      OP.get(b, 21); OP.i32(b, OFF_BARE); OP.ld8u(b, 4); OP.st8(b, 4);
-      OP.get(b, 21); OP.i32(b, 5); OP.add(b); OP.set(b, 21);
-      OP.end(b);
-      OP.end(b);
-      OP.end(b);
-      OP.end(b);
-    };
+    OP.get(b, 2); OP.get(b, 3); OP.ge_u(b);
+    OP.if_(b); OP.ret(b); OP.end(b);
+    OP.i32(b, REG_OUT_POS); OP.ld32(b); OP.set(b, 5);
+    OP.get(b, 1); OP.get(b, 2); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.tee(b, 6);
+    OP.ld32(b, 0); OP.set(b, 7);
 
+    OP.block(b); OP.loop(b);
+    OP.get(b, 6); OP.ld32(b, 4); OP.tee(b, 8); OP.get(b, 7); OP.sub(b); OP.set(b, 9);
+    OP.get(b, 5); OP.get(b, 9); OP.add(b); OP.i32(b, OUT_BASE + OUT_CAP - 80); OP.gt_u(b);
+    OP.if_(b);
+    OP.i32(b, REG_OUT_POS); OP.get(b, 5); OP.st32(b);
+    OP.get(b, 0); OP.get(b, 7); OP.get(b, 9); OP.call(b, F_WLINE);
+    OP.i32(b, REG_OUT_POS); OP.ld32(b); OP.set(b, 5);
+    OP.else_(b);
+    OP.get(b, 5); OP.get(b, 0); OP.st8(b);
+    OP.get(b, 5); OP.i32(b, 1); OP.add(b); OP.set(b, 5);
+    OP.get(b, 9); OP.i32(b, 16); OP.le_u(b);
+    OP.if_(b);
+    OP.get(b, 5); OP.get(b, 7); OP.v128_load(b, 0); OP.v128_store(b, 0);
+    OP.else_(b);
+    OP.get(b, 9); OP.i32(b, 32); OP.le_u(b);
+    OP.if_(b);
+    OP.get(b, 5); OP.get(b, 7); OP.v128_load(b, 0); OP.v128_store(b, 0);
+    OP.get(b, 5); OP.get(b, 7); OP.v128_load(b, 16); OP.v128_store(b, 16);
+    OP.else_(b);
+    OP.get(b, 9); OP.i32(b, 64); OP.le_u(b);
+    OP.if_(b);
+    OP.get(b, 5); OP.get(b, 7); OP.v128_load(b, 0); OP.v128_store(b, 0);
+    OP.get(b, 5); OP.get(b, 7); OP.v128_load(b, 16); OP.v128_store(b, 16);
+    OP.get(b, 5); OP.get(b, 7); OP.v128_load(b, 32); OP.v128_store(b, 32);
+    OP.get(b, 5); OP.get(b, 7); OP.v128_load(b, 48); OP.v128_store(b, 48);
+    OP.else_(b);
+    OP.get(b, 5); OP.get(b, 7); OP.get(b, 9); OP.mcopy(b);
+    OP.end(b);
+    OP.end(b);
+    OP.end(b);
+    OP.get(b, 5); OP.get(b, 9); OP.add(b); OP.set(b, 5);
+
+    OP.get(b, 2); OP.i32(b, 1); OP.add(b); OP.get(b, 4); OP.eq(b);
+    OP.if_(b);
+    OP.get(b, 9); OP.i32(b, 2); OP.lt_u(b);
+    OP.if_(b);
+    OP.get(b, 5); OP.i32(b, OFF_BARE); OP.ld32(b, 0, 0); OP.st32(b, 0, 0);
+    OP.get(b, 5); OP.i32(b, OFF_BARE); OP.ld8u(b, 4); OP.st8(b, 4);
+    OP.get(b, 5); OP.i32(b, 5); OP.add(b); OP.set(b, 5);
+    OP.else_(b);
+    OP.get(b, 7); OP.get(b, 9); OP.add(b); OP.i32(b, 2); OP.sub(b); OP.ld16u(b); OP.i32(b, 0x6e5c); OP.ne(b);
+    OP.if_(b);
+    OP.get(b, 5); OP.i32(b, OFF_BARE); OP.ld32(b, 0, 0); OP.st32(b, 0, 0);
+    OP.get(b, 5); OP.i32(b, OFF_BARE); OP.ld8u(b, 4); OP.st8(b, 4);
+    OP.get(b, 5); OP.i32(b, 5); OP.add(b); OP.set(b, 5);
+    OP.end(b);
+    OP.end(b);
+    OP.end(b);
+    OP.end(b);
+
+    OP.get(b, 2); OP.i32(b, 1); OP.add(b); OP.tee(b, 2); OP.get(b, 3); OP.ge_u(b); OP.br_if(b, 1);
+    OP.get(b, 8); OP.set(b, 7);
+    OP.get(b, 6); OP.i32(b, 4); OP.add(b); OP.set(b, 6);
+    OP.br(b, 0);
+    OP.end(b); OP.end(b);
+    OP.i32(b, REG_OUT_POS); OP.get(b, 5); OP.st32(b);
+    funcs.push(encodeFunc([I32, I32, I32, I32, I32], b));
+  }
+
+  // 16: emitPatch(oldN=0, newM=1, isFirst=2) -> void
+  {
+    const b = [];
     OP.i32(b, OUT_BASE); OP.set(b, 17);
     OP.get(b, 17); OP.get(b, 2); OP.if_(b, I32); OP.i32(b, 0x5b); OP.else_(b); OP.i32(b, 0x2c); OP.end(b); OP.st8(b);
     OP.get(b, 17); OP.i32(b, 0x22); OP.st8(b, 1);
@@ -1817,8 +1860,6 @@ function buildWasmBytes() {
     OP.get(b, 11); OP.get(b, 10); OP.sub(b); OP.call(b, F_WU32);
     OP.i32(b, OFF_NL); OP.i32(b, 2); OP.call(b, F_WCOPY);
 
-    OP.i32(b, REG_OUT_POS); OP.ld32(b); OP.set(b, 21);
-
     OP.get(b, 8); OP.set(b, 12);
     OP.get(b, 5); OP.set(b, 7);
     OP.block(b); OP.loop(b);
@@ -1829,42 +1870,17 @@ function buildWasmBytes() {
     OP.get(b, 17); OP.ld32(b, 8); OP.set(b, 15);
     OP.get(b, 17); OP.ld32(b, 12); OP.set(b, 16);
 
-    OP.block(b); OP.loop(b);
-    OP.get(b, 12); OP.get(b, 13); OP.ge_u(b); OP.br_if(b, 1);
-    emitFastLine(0x3d, OLD_OFF, 0, () => OP.get(b, 12));
-    OP.get(b, 12); OP.i32(b, 1); OP.add(b); OP.set(b, 12);
-    OP.br(b, 0);
-    OP.end(b); OP.end(b);
-
-    OP.i32(b, 0); OP.set(b, 19);
-    OP.block(b); OP.loop(b);
-    OP.get(b, 19); OP.get(b, 15); OP.ge_u(b); OP.br_if(b, 1);
-    emitFastLine(0x2d, OLD_OFF, 0, () => { OP.get(b, 13); OP.get(b, 19); OP.add(b); });
-    OP.get(b, 19); OP.i32(b, 1); OP.add(b); OP.set(b, 19);
-    OP.br(b, 0);
-    OP.end(b); OP.end(b);
-
-    OP.i32(b, 0); OP.set(b, 19);
-    OP.block(b); OP.loop(b);
-    OP.get(b, 19); OP.get(b, 16); OP.ge_u(b); OP.br_if(b, 1);
-    emitFastLine(0x2b, NEW_OFF, 1, () => { OP.get(b, 14); OP.get(b, 19); OP.add(b); });
-    OP.get(b, 19); OP.i32(b, 1); OP.add(b); OP.set(b, 19);
-    OP.br(b, 0);
-    OP.end(b); OP.end(b);
+    OP.i32(b, 0x3d); OP.i32(b, OLD_OFF); OP.get(b, 12); OP.get(b, 13); OP.get(b, 0); OP.call(b, F_EMIT_RANGE);
+    OP.i32(b, 0x2d); OP.i32(b, OLD_OFF); OP.get(b, 13); OP.get(b, 13); OP.get(b, 15); OP.add(b); OP.get(b, 0); OP.call(b, F_EMIT_RANGE);
+    OP.i32(b, 0x2b); OP.i32(b, NEW_OFF); OP.get(b, 14); OP.get(b, 14); OP.get(b, 16); OP.add(b); OP.get(b, 1); OP.call(b, F_EMIT_RANGE);
 
     OP.get(b, 13); OP.get(b, 15); OP.add(b); OP.set(b, 12);
     OP.get(b, 7); OP.i32(b, 1); OP.add(b); OP.set(b, 7);
     OP.br(b, 0);
     OP.end(b); OP.end(b);
 
-    OP.block(b); OP.loop(b);
-    OP.get(b, 12); OP.get(b, 9); OP.ge_u(b); OP.br_if(b, 1);
-    emitFastLine(0x3d, OLD_OFF, 0, () => OP.get(b, 12));
-    OP.get(b, 12); OP.i32(b, 1); OP.add(b); OP.set(b, 12);
-    OP.br(b, 0);
-    OP.end(b); OP.end(b);
+    OP.i32(b, 0x3d); OP.i32(b, OLD_OFF); OP.get(b, 12); OP.get(b, 9); OP.get(b, 0); OP.call(b, F_EMIT_RANGE);
 
-    OP.i32(b, REG_OUT_POS); OP.get(b, 21); OP.st32(b);
     OP.get(b, 6); OP.i32(b, 1); OP.add(b); OP.set(b, 5);
     OP.br(b, 0);
     OP.end(b); OP.end(b);
@@ -1872,7 +1888,7 @@ function buildWasmBytes() {
     OP.i32(b, 16); OP.call(b, F_FLUSH_IF);
     OP.i32(b, REG_OUT_POS); OP.ld32(b); OP.tee(b, 17); OP.i32(b, 0x22); OP.st8(b);
     OP.i32(b, REG_OUT_LEN); OP.get(b, 17); OP.i32(b, 1); OP.add(b); OP.i32(b, OUT_BASE); OP.sub(b); OP.st32(b);
-    funcs.push(encodeFunc(new Array(20).fill(I32), b));
+    funcs.push(encodeFunc(new Array(15).fill(I32), b));
   }
 
   // 16: processCase(inPos=0, inEnd=1, isFirst=2) -> i32
@@ -2109,7 +2125,8 @@ const bytes = buildWasmBytes();
 const b64 = bytes.toString('base64');
 
 const runnerSrc = `'use strict';
-// Generated by build-wasm.mjs — Pure-CJS 4.25MiB Overlaid Liftoff-ST Zero-ID_OFF/ID_LEN Branchless-Flags Mega-Run-Collapsed SIMD128 WASM v6.3.
+// Generated by build-wasm.mjs — Pure-CJS 19B-TS 4.25MiB Zero-ID_OFF Branchless-SoA Mega-Run-Collapsed SIMD128-Emit Liftoff WASM v6.4.
+process.getBuiltinModule('v8').setFlagsFromString('--liftoff-only --no-incremental-marking');
 const fs = process.getBuiltinModule('fs');
 const IN_BASE = ${IN_BASE}, IN_CAP = ${IN_CAP}, OUT_BASE = ${OUT_BASE}, INIT_PAGES = ${INIT_PAGES};
 const REG_NEXT_IN = ${REG_NEXT_IN >> 2}, REG_OUT_LEN = ${REG_OUT_LEN >> 2};
@@ -2142,9 +2159,14 @@ for (;;) {
   const st = proc(inPos, inEnd, isFirst);
   if (st === 0) {
     const ol = i32[REG_OUT_LEN];
-    if (ol > 0) fs.writeSync(outFd, u8, OUT_BASE, ol);
     inPos = i32[REG_NEXT_IN];
     isFirst = 0;
+    if (inPos < inEnd && u8[inPos] === 0x5d) {
+      u8[OUT_BASE + ol] = 0x5d;
+      fs.writeSync(outFd, u8, OUT_BASE, ol + 1);
+      break;
+    }
+    if (ol > 0) fs.writeSync(outFd, u8, OUT_BASE, ol);
   } else if (st === 2) {
     if (isFirst) { u8[OUT_BASE] = 0x5b; u8[OUT_BASE + 1] = 0x5d; fs.writeSync(outFd, u8, OUT_BASE, 2); }
     else { u8[OUT_BASE] = 0x5d; fs.writeSync(outFd, u8, OUT_BASE, 1); }
@@ -2178,4 +2200,4 @@ if (fb) {
 `;
 
 writeFileSync(resolve(__dirname, 'r.cjs'), runnerSrc);
-console.log('Built v6.3 r.cjs: wasmBytes=' + bytes.length + ', r.cjs bytes=' + runnerSrc.length);
+console.log('Built v6.4 r.cjs: wasmBytes=' + bytes.length + ', r.cjs bytes=' + runnerSrc.length);
