@@ -1,1 +1,1 @@
-require('./r.cjs');
+process.getBuiltinModule('v8').setFlagsFromString('--liftoff-only --no-incremental-marking');require('./r.cjs');
