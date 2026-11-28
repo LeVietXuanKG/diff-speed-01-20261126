@@ -1,11 +1,4 @@
-// Builds v6.3 Pure-CJS 4.25MiB Overlaid Liftoff-ST Zero-ID_OFF/ID_LEN L1-Resident Branchless-Flags Mega-Run-Collapsed SIMD128 WASM engine.
-// Upgrades over v6.2:
-// 1. Eliminates ID_OFF (160 KiB) & ID_LEN (80 KiB) completely (canonical lookup via OLD_OFF[ID_POS_A[id]] / NEW_OFF[ID_POS_B[id]]): -3 pages (68 pages = 4.25MiB), -150k memory writes in scanA!
-// 2. 100% branchless ID_FLAGS bitmask (scanA dup = unconditional 3; scanB = f | ((f & 0x10) << 1) | 0x10 -> zero branch mispredicts!).
-// 3. Zero-loop fast emitHash64 (single SplitMix64 finalizer, O(1) 2B/3B blank/brace hash -> 2x fewer ops!).
-// 4. Loop-invariant delta = p - aOff in scanB 64B SIMD Span-Sync (breaks serial p dependency!).
-// 5. Same-diagonal identical-gap Mega-Run Collapse in runLisKadane (RSPAN_BASE overlaid on dead ID_POS_A: 3.3x fewer runs 22.4k -> 6.8k across kadF/kadB/solveGaps!) + cached prevTailNode in LIS + looped dead+common prefix in F_MYERS!
-// 6. Early V8 flags in main.ts (--liftoff-only --single-threaded --no-opt --no-sparkplug) + process.getBuiltinModule('fs') in r.cjs!
+// Builds v8.0 Pure-CJS 18B-TS 3.44MiB Zero-Cold-Page Overlaid Dynamic-Grow 128KB-u16-L2-HT + 16b-SInfo.tag + Zero-Branch-64b-Hash + Adaptive-LF/CRLF-64B-SIMD + 128B-SIMD-BlockSync + i32x4-Offsets + Packed-UIJ/LXY/Runs + LT_U-Myers Liftoff WASM engine.
 import { writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,39 +7,42 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 
 const I32 = 0x7f, I64 = 0x7e, V128 = 0x7b, VOID = 0x40;
 
-// 4.25 MiB (68 pages) Zero-Cold-Page Overlaid SoA Memory Map (ZERO ID_OFF / ID_LEN!)
-const IN_BASE    = 0x000400;
-const IN_CAP     = 0x2b0000;       // 2.69 MiB sliding input window (0x000400..0x2b0400)
-const OLD_OFF    = 0x2b0440;       // 40961 * 4 = 160 KiB (ends 0x2d8444)
-const NEW_OFF    = 0x2d8460;       // 40961 * 4 = 160 KiB (ends 0x300464)
-// Dead region during emitPatch: 0x300480..0x3ea480 (936 KiB) -> Overlaid as OUT_BASE (928 KiB)!
-const ARR_A      = 0x300480;       // 40960 * 2 = 80 KiB (ends 0x314480)
-const ARR_B      = 0x314480;       // 40960 * 2 = 80 KiB (ends 0x328480)
-const ID_FLAGS   = 0x328480;       // 40960 * 1 = 40 KiB -> L1-CACHE RESIDENT! (ends 0x332480)
-const ID_POS_A   = 0x332480;       // 40960 * 2 = 80 KiB -> Reused as RSPAN_BASE after scanB! (ends 0x346480)
-const ID_POS_B   = 0x346480;       // 40960 * 2 = 80 KiB (ends 0x35a480)
-const HT_BASE    = 0x35a480;       // 65536 * 4 = 256 KiB -> Reused as RLEN_BASE + RGAP_BASE! (ends 0x39a480)
-const LX_BASE    = 0x39a480;       // 40960 * 2 = 80 KiB (ends 0x3ae480)
-const LY_BASE    = 0x3ae480;       // 40960 * 2 = 80 KiB (ends 0x3c2480)
-const PREV_BASE  = 0x3c2480;       // 40961 * 4 = 160 KiB -> Reused as MYERS_V/H/NODES! (ends 0x3ea484)
-const OUT_BASE   = ARR_A;
-const OUT_CAP    = 0x0e8000;       // 928 KiB (0x300480..0x3e8480 < 0x3ea480)
-const RSPAN_BASE = ID_POS_A;       // 40960 * 2 = 80 KiB (ID_POS_A is 100% dead after scanB!)
-const RLEN_BASE  = HT_BASE;            // 40960 * 2 = 80 KiB
-const RGAP_BASE  = HT_BASE + 0x14000;  // 40961 * 4 = 160 KiB (ends HT_BASE + 240 KiB < 256 KiB)
-// Live during emitPatch:
-const UI_BASE    = 0x3ea480;       // 40960 * 4 = 160 KiB -> CHG_BASE first half
-const UJ_BASE    = 0x412480;       // 40960 * 4 = 160 KiB -> CHG_BASE second half (ends 0x43a480 = 4.228 MiB!)
-const INIT_PAGES = 68;             // 68 * 64 KiB = 4.25 MiB
+// 3.4375 MiB (55 pages) Zero-Cold-Page Overlaid Arena with IN_BASE at end + 64B tail guard!
+const OLD_OFF    = 0x000400;       // 40961 * 4 = 160 KiB (ends 0x028404)
+const NEW_OFF    = 0x028410;       // 40961 * 4 = 160 KiB (ends 0x050414)
+// Live during emitPatch (160 KiB total — overlaid by UIJ_BASE during LIS & KAD_P_BASE during Kadane!):
+const UIJ_BASE   = 0x050420;       // 40960 * 4 = 160 KiB packed (ui<<16)|uj (ends 0x078420)
+const KAD_P_BASE = UIJ_BASE;       // 20000 * 4 = 80 KiB packed (pB<<16)|pA (2 x i16)
+const CHG_BASE   = UIJ_BASE;       // 20480 * 8 = 160 KiB (4 x u16: oldStart, newStart, del, ins)
+// Dead region during emitPatch: 0x078420..0x106420 (568 KiB) -> Overlaid as OUT_BASE!
+const ARR_A      = 0x078420;       // 40960 * 2 = 80 KiB (ends 0x08C420)
+const ARR_B      = 0x08C420;       // 40960 * 2 = 80 KiB (ends 0x0A0420)
+const ID_FLAGS   = 0x0A0420;       // 40960 * 1 = 40 KiB -> L1-resident! (ends 0x0AA420)
+// Scan-phase arrays (0x0AA420..0x106420 = 368 KiB), aggressively overlaid across LIS / Kadane / Myers!
+const HT_BASE    = 0x0AA420;       // 65536 * 2 = 128 KiB u16 L2-resident HT (ends 0x0CA420)
+const ID_SINFO   = 0x0CA420;       // 40960 * 4 = 160 KiB packed (tag16<<16)|pos (ends 0x0F2420)
+const ID_POS_B   = 0x0F2420;       // 40960 * 2 = 80 KiB (ends 0x106420)
+// Overlays inside dead HT + ID_SINFO + ID_POS_B:
+const LXY_BASE   = 0x0AA420;       // 40960 * 4 = 160 KiB packed (ly<<16)|lx (ends 0x0D2420)
+const RUNS_BASE  = 0x0AA420;       // 20000 * 8 = 160 KiB packed [lx, ly, rlen, rspan] (ends 0x0D1520)
+const PREV_BASE  = 0x0D2420;       // 40960 * 2 = 80 KiB u16 (ends 0x0E6420)
+const RGAP_BASE  = 0x0D2420;       // 20000 * 4 = 80 KiB (2 x i16) (ends 0x0E5CA0)
+const MYERS_V    = 0x0D2420;       // 3076 * 4 = 12,304 B
+const MYERS_H    = 0x0D2420 + 0x3100; // 3076 * 4 = 12,304 B
+const MYERS_NODES = 0x0D2420 + 0x6200; // 188 KiB -> 23,500 nodes (ends 0x106420)!
+const OUT_BASE   = ARR_A;          // 0x078420..0x106420: 568 KiB -> 1 single writeSync per case (4 total vs 12)!
+const OUT_CAP    = 0x08E000;       // 568 KiB
+// Input buffer at END of arena -> mem.grow extends IN_CAP in-place with ZERO fallback + 64B tail guard!
+const IN_BASE    = 0x106440;
+const INIT_PAGES = 56;             // 56 * 64 KiB = 3.50 MiB -> INIT_IN_CAP = 2,595,712 B (> 2,540,038 B JSON g-0003!)
+const INIT_IN_CAP = INIT_PAGES * 65536 - IN_BASE - 64;
 
-const MYERS_V = PREV_BASE;
-const MYERS_H = PREV_BASE + 0x3100;
-const MYERS_NODES = PREV_BASE + 0x6200;
 const MYERS_MAX_D = 1536;
-const MYERS_MAX_NODES = 16500;
-const CHG_BASE = UI_BASE;
+const MYERS_MAX_NODES = 23000;
+const MYERS_SENTINEL = -0x40000000; // LT_U-Myers sentinel: (SENTINEL+1)<u N and (SENTINEL-k)<u M both FALSE!
 const MAX_LINES = 40956;
 const MAX_IDS = 40900;
+const MAX_RUNS = 19990;
 const MAX_CHANGES = 20400;
 
 const REG_NEXT_IN  = 0x04;
@@ -64,6 +60,7 @@ const REG_NEW_M    = 0x30;
 const REG_ERR      = 0x34;
 const REG_NEXT_ID  = 0x38;
 const REG_PRED_A   = 0x3c;
+const REG_IS_CRLF  = 0x40;
 const REG_TMP_DIG  = 0x60;
 
 function uleb(out, v) {
@@ -117,6 +114,7 @@ const OP = {
   ld16s: (b, off = 0) => { b.push(0x2e, 0); uleb(b, off); },
   ld16u: (b, off = 0) => { b.push(0x2f, 0); uleb(b, off); },
   st32: (b, off = 0, align = 2) => { b.push(0x36); uleb(b, align); uleb(b, off); },
+  st64: (b, off = 0, align = 0) => { b.push(0x37); uleb(b, align); uleb(b, off); },
   st8: (b, off = 0) => { b.push(0x3a, 0); uleb(b, off); },
   st16: (b, off = 0) => { b.push(0x3b, 0); uleb(b, off); },
   i32: (b, v) => { b.push(0x41); sleb(b, v | 0); },
@@ -153,7 +151,6 @@ const OP = {
   xor64: (b) => b.push(0x85),
   shl64: (b) => b.push(0x86),
   shr64_u: (b) => b.push(0x88),
-  rotl64: (b) => b.push(0x89),
   wrap32: (b) => b.push(0xa7),
   ext64u: (b) => b.push(0xad),
   mcopy: (b) => b.push(0xfc, 0x0a, 0x00, 0x00),
@@ -161,10 +158,13 @@ const OP = {
   v128_load: (b, off = 0) => { b.push(0xfd, 0x00, 0x00); uleb(b, off); },
   v128_store: (b, off = 0) => { b.push(0xfd, 0x0b, 0x00); uleb(b, off); },
   i8x16_splat: (b) => b.push(0xfd, 0x0f),
+  i32x4_splat: (b) => b.push(0xfd, 0x11),
   i8x16_eq: (b) => b.push(0xfd, 0x23),
   v128_and: (b) => b.push(0xfd, 0x4e),
+  v128_andnot: (b) => b.push(0xfd, 0x4f),
   v128_or: (b) => b.push(0xfd, 0x50),
   i8x16_bitmask: (b) => b.push(0xfd, 0x64),
+  i32x4_add: (b) => b.push(0xfd, 0xae, 0x01),
 };
 
 function encodeFunc(locals, body) {
@@ -211,26 +211,26 @@ function buildWasmBytes() {
     [[I32, I32], [I32]],                    // 3
     [[I32, I32, I32, I32], [I32]],          // 4
     [[I32, I32, I32], []],                  // 5
-    [[I32, I32, I32, I32, I32], []],        // 6: emitRange(opByte, offTable, startIdx, endIdx, lastLine)
+    [[I32, I32, I32, I32, I32], []],        // 6
   ];
   const funcTypeIdx = [
     1, // 1: memEq
     2, // 2: flushIfNeeded
     2, // 3: writeU32
     0, // 4: writeCopy
-    5, // 5: writeLine (rare overflow)
+    5, // 5: writeLine
     3, // 6: skipWs
-    1, // 7: internATail(off, len, idxPos) -> id (only called on <64B tail!)
-    1, // 8: internBMiss(off, len, idxPos) -> id
+    1, // 7: internATail
+    1, // 8: internBMiss
     0, // 9: emitChange
     4, // 10: myersGap
-    3, // 11: scanOldAndInternA(p, end) -> nextPos
-    1, // 12: scanNewAndSpanSyncB(p, end, oldN) -> nextPos
-    1, // 13: runLisKadane(pre, endA, endB) -> numRuns
-    4, // 14: solveGaps(pre, endA, endB, numRuns) -> err
-    6, // 15: emitRange(opByte, offTable, startIdx, endIdx, lastLine)
-    5, // 16: emitPatch(oldN, newM, isFirst)
-    1, // 17: processCase(inPos, inEnd, isFirst)
+    3, // 11: scanOldAndInternA
+    1, // 12: scanNewAndSpanSyncB
+    1, // 13: runLisKadane
+    4, // 14: solveGaps
+    6, // 15: emitRange
+    5, // 16: emitPatch
+    1, // 17: processCase
   ];
 
   const LIT_BASE = 0x0100;
@@ -254,82 +254,54 @@ function buildWasmBytes() {
 
   const funcs = [];
 
-  // Shared O(1) Zero-Loop Fast 64-bit hash (2x fewer ops, O(1) 2B/3B blank/brace hash!)
-  const emitHash64 = (b, offL, lenL, hL) => {
+  // Ultra-fast 1-Branch 1-Multiply 64-bit hash -> slotL (top 16b) AND tagShiftL (high 16b = tag16 << 16)!
+  // Uses 64B guard padding at end of linear memory so ld64(off) for len=1..7 is ALWAYS safe and branchless!
+  const emitSlotAndTag = (b, offL, lenL, slotL, tagShiftL) => {
     OP.get(b, lenL); OP.i32(b, 8); OP.ge_u(b);
-    OP.if_(b);
+    OP.if_(b, I64);
     OP.get(b, offL); OP.ld64(b, 0, 0);
     OP.get(b, offL); OP.get(b, lenL); OP.add(b); OP.i32(b, 8); OP.sub(b); OP.ld64(b, 0, 0);
-    OP.i64(b, 0xbf58476d1ce4e5b9n); OP.mul64(b); OP.xor64(b);
-    OP.get(b, lenL); OP.ext64u(b); OP.i64(b, 0x9e3779b97f4a7c15n); OP.mul64(b); OP.xor64(b);
-    OP.set(b, hL);
-    OP.get(b, lenL); OP.i32(b, 16); OP.ge_u(b);
-    OP.if_(b);
-    OP.get(b, hL);
-    OP.get(b, offL); OP.get(b, lenL); OP.i32(b, 1); OP.shr_u(b); OP.add(b); OP.i32(b, 4); OP.sub(b); OP.ld64(b, 0, 0);
-    OP.i64(b, 0x94d049bb133111ebn); OP.mul64(b); OP.xor64(b); OP.set(b, hL);
-    OP.end(b);
+    OP.xor64(b);
+    OP.get(b, lenL); OP.ext64u(b); OP.i64(b, 32n); OP.shl64(b); OP.xor64(b);
     OP.else_(b);
-    OP.get(b, lenL); OP.i32(b, 4); OP.ge_u(b);
-    OP.if_(b);
-    OP.get(b, offL); OP.ld32(b, 0, 0); OP.ext64u(b);
-    OP.get(b, offL); OP.get(b, lenL); OP.add(b); OP.i32(b, 4); OP.sub(b); OP.ld32(b, 0, 0); OP.ext64u(b); OP.i64(b, 32n); OP.shl64(b); OP.or64(b);
-    OP.get(b, lenL); OP.ext64u(b); OP.i64(b, 0x9e3779b97f4a7c15n); OP.mul64(b); OP.xor64(b); OP.set(b, hL);
-    OP.else_(b);
-    OP.get(b, lenL); OP.i32(b, 2); OP.eq(b);
-    OP.if_(b);
-    OP.get(b, offL); OP.ld16u(b); OP.ext64u(b); OP.i64(b, 0x9e3779b97f4a7c15n); OP.xor64(b); OP.set(b, hL);
-    OP.else_(b);
-    OP.get(b, lenL); OP.i32(b, 3); OP.eq(b);
-    OP.if_(b);
-    OP.get(b, offL); OP.ld16u(b); OP.get(b, offL); OP.ld8u(b, 2); OP.i32(b, 16); OP.shl(b); OP.or(b); OP.ext64u(b);
-    OP.i64(b, 0xbf58476d1ce4e5b9n); OP.xor64(b); OP.set(b, hL);
-    OP.else_(b);
-    OP.get(b, lenL);
-    OP.if_(b); OP.get(b, offL); OP.ld8u(b); OP.ext64u(b); OP.i64(b, 0x94d049bb133111ebn); OP.xor64(b); OP.set(b, hL);
-    OP.else_(b); OP.i64(b, 0x517cc1b727220a95n); OP.set(b, hL); OP.end(b);
+    // Zero-branch exact mask for len in 1..7: ld64(off) << ((8 - len) << 3) ^ len!
+    OP.get(b, offL); OP.ld64(b, 0, 0);
+    OP.i32(b, 8); OP.get(b, lenL); OP.sub(b); OP.i32(b, 3); OP.shl(b); OP.ext64u(b);
+    OP.shl64(b);
+    OP.get(b, lenL); OP.ext64u(b); OP.xor64(b);
     OP.end(b);
-    OP.end(b);
-    OP.end(b);
-    OP.end(b);
-    OP.get(b, hL); OP.get(b, hL); OP.i64(b, 30n); OP.shr64_u(b); OP.xor64(b);
-    OP.i64(b, 0xbf58476d1ce4e5b9n); OP.mul64(b); OP.tee(b, hL);
-    OP.get(b, hL); OP.i64(b, 27n); OP.shr64_u(b); OP.xor64(b); OP.set(b, hL);
+    OP.i64(b, 0x9e3779b97f4a7c15n); OP.mul64(b);
+    // Top 32 bits hold (slot16 << 16) | tag16! Extract via one shr64_u(32) + wrap32!
+    OP.i64(b, 32n); OP.shr64_u(b); OP.wrap32(b); OP.tee(b, tagShiftL);
+    OP.i32(b, 16); OP.shr_u(b); OP.set(b, slotL);
+    // Shift tag16 into upper 16 bits for direct comparison with (sinfo & 0xffff0000)!
+    OP.get(b, tagShiftL); OP.i32(b, 16); OP.shl(b); OP.set(b, tagShiftL);
   };
 
-  // Inline fast memEq check for short <=16B lines (avoids F_MEMEQ call on ~70% of duplicates!), calls F_MEMEQ for >16B.
-  // Leaves i32 (1=equal, 0=not equal) on stack.
+  // Zero-branch <=8B, 2-load <=16B, SIMD >16B inline equality!
   const emitInlineEq = (b, p1L, p2L, lenL) => {
-    OP.get(b, lenL); OP.i32(b, 16); OP.le_u(b);
+    OP.get(b, lenL); OP.i32(b, 8); OP.le_u(b);
     OP.if_(b, I32);
-    OP.get(b, lenL); OP.i32(b, 8); OP.ge_u(b);
+    OP.get(b, p1L); OP.ld64(b, 0, 0);
+    OP.get(b, p2L); OP.ld64(b, 0, 0);
+    OP.xor64(b);
+    OP.i32(b, 8); OP.get(b, lenL); OP.sub(b); OP.i32(b, 3); OP.shl(b); OP.ext64u(b);
+    OP.shl64(b);
+    OP.eqz64(b);
+    OP.else_(b);
+    OP.get(b, lenL); OP.i32(b, 16); OP.le_u(b);
     OP.if_(b, I32);
     OP.get(b, p1L); OP.ld64(b, 0, 0); OP.get(b, p2L); OP.ld64(b, 0, 0); OP.eq64(b);
     OP.get(b, p1L); OP.get(b, lenL); OP.add(b); OP.i32(b, 8); OP.sub(b); OP.ld64(b, 0, 0);
     OP.get(b, p2L); OP.get(b, lenL); OP.add(b); OP.i32(b, 8); OP.sub(b); OP.ld64(b, 0, 0); OP.eq64(b);
     OP.and(b);
     OP.else_(b);
-    OP.get(b, lenL); OP.i32(b, 4); OP.ge_u(b);
-    OP.if_(b, I32);
-    OP.get(b, p1L); OP.ld32(b, 0, 0); OP.get(b, p2L); OP.ld32(b, 0, 0); OP.eq(b);
-    OP.get(b, p1L); OP.get(b, lenL); OP.add(b); OP.i32(b, 4); OP.sub(b); OP.ld32(b, 0, 0);
-    OP.get(b, p2L); OP.get(b, lenL); OP.add(b); OP.i32(b, 4); OP.sub(b); OP.ld32(b, 0, 0); OP.eq(b);
-    OP.and(b);
-    OP.else_(b);
-    OP.get(b, lenL); OP.i32(b, 2); OP.eq(b);
-    OP.if_(b, I32);
-    OP.get(b, p1L); OP.ld16u(b); OP.get(b, p2L); OP.ld16u(b); OP.eq(b);
-    OP.else_(b);
     OP.get(b, p1L); OP.get(b, p2L); OP.get(b, lenL); OP.call(b, F_MEMEQ);
     OP.end(b);
-    OP.end(b);
-    OP.end(b);
-    OP.else_(b);
-    OP.get(b, p1L); OP.get(b, p2L); OP.get(b, lenL); OP.call(b, F_MEMEQ);
     OP.end(b);
   };
 
-  // 1: memEq128(p1=0, p2=1, len=2) -> i32
+  // 1: memEq128(p1=0, p2=1, len=2) -> i32 (called for len > 16; also safe for any len >= 1!)
   {
     const b = [];
     OP.get(b, 2); OP.i32(b, 16); OP.ge_u(b);
@@ -367,25 +339,9 @@ function buildWasmBytes() {
     OP.if_(b); OP.i32(b, 0); OP.ret(b); OP.end(b);
     OP.i32(b, 1); OP.ret(b);
     OP.end(b);
-    OP.get(b, 2); OP.i32(b, 4); OP.ge_u(b);
-    OP.if_(b);
-    OP.get(b, 0); OP.ld32(b, 0, 0); OP.get(b, 1); OP.ld32(b, 0, 0); OP.ne(b);
-    OP.if_(b); OP.i32(b, 0); OP.ret(b); OP.end(b);
-    OP.get(b, 0); OP.get(b, 2); OP.add(b); OP.i32(b, 4); OP.sub(b); OP.ld32(b, 0, 0);
-    OP.get(b, 1); OP.get(b, 2); OP.add(b); OP.i32(b, 4); OP.sub(b); OP.ld32(b, 0, 0); OP.ne(b);
-    OP.if_(b); OP.i32(b, 0); OP.ret(b); OP.end(b);
-    OP.i32(b, 1); OP.ret(b);
-    OP.end(b);
-    OP.block(b); OP.loop(b);
-    OP.get(b, 2); OP.eqz(b); OP.br_if(b, 1);
-    OP.get(b, 0); OP.ld8u(b); OP.get(b, 1); OP.ld8u(b); OP.ne(b);
-    OP.if_(b); OP.i32(b, 0); OP.ret(b); OP.end(b);
-    OP.get(b, 0); OP.i32(b, 1); OP.add(b); OP.set(b, 0);
-    OP.get(b, 1); OP.i32(b, 1); OP.add(b); OP.set(b, 1);
-    OP.get(b, 2); OP.i32(b, 1); OP.sub(b); OP.set(b, 2);
-    OP.br(b, 0);
-    OP.end(b); OP.end(b);
-    OP.i32(b, 1);
+    OP.get(b, 2); OP.eqz(b); OP.if_(b); OP.i32(b, 1); OP.ret(b); OP.end(b);
+    OP.get(b, 0); OP.ld64(b, 0, 0); OP.get(b, 1); OP.ld64(b, 0, 0); OP.xor64(b);
+    OP.i32(b, 8); OP.get(b, 2); OP.sub(b); OP.i32(b, 3); OP.shl(b); OP.ext64u(b); OP.shl64(b); OP.eqz64(b);
     funcs.push(encodeFunc([], b));
   }
 
@@ -506,119 +462,114 @@ function buildWasmBytes() {
     funcs.push(encodeFunc([I32], b));
   }
 
-  // 7: internATail(off=0, len=1, idxPos=2) -> id (or -1 on overflow) — called ONLY for final <64B tail of old!
-  // Zero ID_OFF/ID_LEN: canonical line via OLD_OFF[ID_POS_A[id]] + branchless ID_FLAGS=3 on dup!
-  // Locals: 3=h64(I64), 4=slot, 5=tagHi16, 6=htPtr, 7=word, 8=id, 9=p1, 10=offPtr, 11=unused, 12=gen8
+  // 7: internATail(off=0, len=1, idxPos=2) -> id (u16 L2-HT + 16b SInfo.tag!)
+  // Locals: 3=slot, 4=htPtr, 5=id, 6=p1, 7=offPtr, 8=tagShift, 9=sinfo
   {
     const b = [];
     OP.get(b, 1); OP.i32(b, 65530); OP.ge_u(b);
     OP.if_(b); OP.i32(b, -1); OP.ret(b); OP.end(b);
-    emitHash64(b, 0, 1, 3);
-    OP.get(b, 3); OP.wrap32(b); OP.i32(b, 0xffff); OP.and(b); OP.set(b, 4);
-    OP.i32(b, REG_GEN); OP.ld32(b); OP.tee(b, 12); OP.i32(b, 8); OP.shl(b);
-    OP.get(b, 3); OP.i64(b, 16n); OP.shr64_u(b); OP.wrap32(b); OP.i32(b, 0xff); OP.and(b);
-    OP.or(b); OP.set(b, 5);
+    emitSlotAndTag(b, 0, 1, 3, 8);
 
     OP.block(b); OP.loop(b);
-    OP.i32(b, HT_BASE); OP.get(b, 4); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.tee(b, 6);
-    OP.ld32(b); OP.tee(b, 7);
-    OP.i32(b, 24); OP.shr_u(b); OP.get(b, 12); OP.ne(b);
+    OP.i32(b, HT_BASE); OP.get(b, 3); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.tee(b, 4);
+    OP.ld16u(b); OP.tee(b, 5);
+    OP.eqz(b);
     OP.if_(b);
-    OP.i32(b, REG_NEXT_ID); OP.ld32(b); OP.tee(b, 8);
+    OP.i32(b, REG_NEXT_ID); OP.ld32(b); OP.tee(b, 5);
     OP.i32(b, MAX_IDS); OP.ge_u(b);
     OP.if_(b); OP.i32(b, -1); OP.ret(b); OP.end(b);
-    OP.i32(b, REG_NEXT_ID); OP.get(b, 8); OP.i32(b, 1); OP.add(b); OP.st32(b);
-    OP.get(b, 6); OP.get(b, 5); OP.i32(b, 16); OP.shl(b); OP.get(b, 8); OP.or(b); OP.st32(b);
-    OP.i32(b, ID_FLAGS); OP.get(b, 8); OP.add(b); OP.i32(b, 0x01); OP.st8(b);
-    OP.i32(b, ID_POS_A); OP.get(b, 8); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.get(b, 2); OP.st16(b);
-    OP.get(b, 8); OP.ret(b);
+    OP.i32(b, REG_NEXT_ID); OP.get(b, 5); OP.i32(b, 1); OP.add(b); OP.st32(b);
+    OP.get(b, 4); OP.get(b, 5); OP.st16(b);
+    OP.i32(b, ID_FLAGS); OP.get(b, 5); OP.add(b); OP.i32(b, 0x01); OP.st8(b);
+    OP.i32(b, ID_SINFO); OP.get(b, 5); OP.i32(b, 2); OP.shl(b); OP.add(b);
+    OP.get(b, 8); OP.get(b, 2); OP.or(b); OP.st32(b);
+    OP.get(b, 5); OP.ret(b);
     OP.end(b);
 
-    OP.get(b, 7); OP.i32(b, 16); OP.shr_u(b); OP.get(b, 5); OP.eq(b);
+    // 1-load SInfo tag filter: rejects 99.998% of collisions without touching OLD_OFF or IN_BUF!
+    OP.i32(b, ID_SINFO); OP.get(b, 5); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.ld32(b); OP.tee(b, 9);
+    OP.i32(b, 0xffff0000); OP.and(b); OP.get(b, 8); OP.eq(b);
     OP.if_(b);
-    OP.get(b, 7); OP.i32(b, 0xffff); OP.and(b); OP.set(b, 8);
-    OP.i32(b, OLD_OFF); OP.i32(b, ID_POS_A); OP.get(b, 8); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.ld16u(b); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.tee(b, 10);
-    OP.ld32(b, 0); OP.set(b, 9);
-    OP.get(b, 10); OP.ld32(b, 4); OP.get(b, 9); OP.sub(b); OP.get(b, 1); OP.eq(b);
+    OP.i32(b, OLD_OFF); OP.get(b, 9); OP.i32(b, 0xffff); OP.and(b); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.tee(b, 7);
+    OP.ld32(b, 0); OP.set(b, 6);
+    OP.get(b, 7); OP.ld32(b, 4); OP.get(b, 6); OP.sub(b); OP.get(b, 1); OP.eq(b);
     OP.if_(b);
-    emitInlineEq(b, 9, 0, 1);
+    emitInlineEq(b, 6, 0, 1);
     OP.if_(b);
-    OP.i32(b, ID_FLAGS); OP.get(b, 8); OP.add(b); OP.i32(b, 3); OP.st8(b);
-    OP.get(b, 8); OP.ret(b);
+    OP.i32(b, ID_FLAGS); OP.get(b, 5); OP.add(b); OP.tee(b, 7); OP.ld8u(b); OP.i32(b, 1); OP.eq(b);
+    OP.if_(b); OP.get(b, 7); OP.i32(b, 3); OP.st8(b); OP.end(b);
+    OP.get(b, 5); OP.ret(b);
     OP.end(b);
     OP.end(b);
     OP.end(b);
 
-    OP.get(b, 4); OP.i32(b, 1); OP.add(b); OP.i32(b, 0xffff); OP.and(b); OP.set(b, 4);
+    OP.get(b, 3); OP.i32(b, 1); OP.add(b); OP.i32(b, 0xffff); OP.and(b); OP.set(b, 3);
     OP.br(b, 0);
     OP.end(b); OP.end(b);
     OP.i32(b, -1);
-    funcs.push(encodeFunc([I64, I32, I32, I32, I32, I32, I32, I32, I32, I32], b));
+    funcs.push(encodeFunc([I32, I32, I32, I32, I32, I32, I32], b));
   }
 
-  // 8: internBMiss(off=0, len=1, idxPos=2) -> id (or -1 on overflow)
-  // Zero ID_OFF/ID_LEN: canonical line via OLD_OFF[ID_POS_A] (if flags&1) or NEW_OFF[ID_POS_B] + branchless ID_FLAGS!
-  // Locals: 3=h64(I64), 4=slot, 5=tagHi16, 6=htPtr, 7=word, 8=id, 9=p1/offPtr, 10=flags, 11=pos, 12=gen8
+  // 8: internBMiss(off=0, len=1, idxPos=2) -> id (u16 L2-HT + 16b SInfo.tag!)
+  // Locals: 3=slot, 4=htPtr, 5=id, 6=p1/offPtr, 7=flags, 8=pos, 9=tagShift, 10=sinfo
   {
     const b = [];
     OP.get(b, 1); OP.i32(b, 65530); OP.ge_u(b);
     OP.if_(b); OP.i32(b, -1); OP.ret(b); OP.end(b);
-    emitHash64(b, 0, 1, 3);
-
-    OP.get(b, 3); OP.wrap32(b); OP.i32(b, 0xffff); OP.and(b); OP.set(b, 4);
-    OP.i32(b, REG_GEN); OP.ld32(b); OP.tee(b, 12); OP.i32(b, 8); OP.shl(b);
-    OP.get(b, 3); OP.i64(b, 16n); OP.shr64_u(b); OP.wrap32(b); OP.i32(b, 0xff); OP.and(b);
-    OP.or(b); OP.set(b, 5);
+    emitSlotAndTag(b, 0, 1, 3, 9);
 
     OP.block(b); OP.loop(b);
-    OP.i32(b, HT_BASE); OP.get(b, 4); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.tee(b, 6);
-    OP.ld32(b); OP.tee(b, 7);
-    OP.i32(b, 24); OP.shr_u(b); OP.get(b, 12); OP.ne(b);
+    OP.i32(b, HT_BASE); OP.get(b, 3); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.tee(b, 4);
+    OP.ld16u(b); OP.tee(b, 5);
+    OP.eqz(b);
     OP.if_(b);
-    OP.i32(b, REG_NEXT_ID); OP.ld32(b); OP.tee(b, 8);
+    OP.i32(b, REG_NEXT_ID); OP.ld32(b); OP.tee(b, 5);
     OP.i32(b, MAX_IDS); OP.ge_u(b);
     OP.if_(b); OP.i32(b, -1); OP.ret(b); OP.end(b);
-    OP.i32(b, REG_NEXT_ID); OP.get(b, 8); OP.i32(b, 1); OP.add(b); OP.st32(b);
-    OP.get(b, 6); OP.get(b, 5); OP.i32(b, 16); OP.shl(b); OP.get(b, 8); OP.or(b); OP.st32(b);
-    OP.i32(b, ID_FLAGS); OP.get(b, 8); OP.add(b); OP.i32(b, 0x10); OP.st8(b);
-    OP.i32(b, ID_POS_B); OP.get(b, 8); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.get(b, 2); OP.st16(b);
-    OP.get(b, 8); OP.ret(b);
+    OP.i32(b, REG_NEXT_ID); OP.get(b, 5); OP.i32(b, 1); OP.add(b); OP.st32(b);
+    OP.get(b, 4); OP.get(b, 5); OP.st16(b);
+    OP.i32(b, ID_FLAGS); OP.get(b, 5); OP.add(b); OP.i32(b, 0x10); OP.st8(b);
+    OP.i32(b, ID_SINFO); OP.get(b, 5); OP.i32(b, 2); OP.shl(b); OP.add(b);
+    OP.get(b, 9); OP.get(b, 2); OP.or(b); OP.st32(b);
+    OP.i32(b, ID_POS_B); OP.get(b, 5); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.get(b, 2); OP.st16(b);
+    OP.get(b, 5); OP.ret(b);
     OP.end(b);
 
-    OP.get(b, 7); OP.i32(b, 16); OP.shr_u(b); OP.get(b, 5); OP.eq(b);
+    OP.i32(b, ID_SINFO); OP.get(b, 5); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.ld32(b); OP.tee(b, 10);
+    OP.i32(b, 0xffff0000); OP.and(b); OP.get(b, 9); OP.eq(b);
     OP.if_(b);
-    OP.get(b, 7); OP.i32(b, 0xffff); OP.and(b); OP.set(b, 8);
-    OP.i32(b, ID_FLAGS); OP.get(b, 8); OP.add(b); OP.ld8u(b); OP.tee(b, 10);
+    OP.get(b, 10); OP.i32(b, 0xffff); OP.and(b); OP.set(b, 8);
+    OP.i32(b, ID_FLAGS); OP.get(b, 5); OP.add(b); OP.ld8u(b); OP.tee(b, 7);
     OP.i32(b, 1); OP.and(b);
-    OP.if_(b, I32);
-    OP.i32(b, OLD_OFF); OP.i32(b, ID_POS_A); OP.get(b, 8); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.ld16u(b); OP.tee(b, 11); OP.i32(b, 2); OP.shl(b); OP.add(b);
-    OP.else_(b);
-    OP.i32(b, NEW_OFF); OP.i32(b, ID_POS_B); OP.get(b, 8); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.ld16u(b); OP.tee(b, 11); OP.i32(b, 2); OP.shl(b); OP.add(b);
-    OP.end(b);
-    OP.tee(b, 9);
-    OP.ld32(b, 4); OP.get(b, 9); OP.ld32(b, 0); OP.tee(b, 9); OP.sub(b); OP.get(b, 1); OP.eq(b);
+    OP.if_(b, I32); OP.i32(b, OLD_OFF);
+    OP.else_(b); OP.i32(b, NEW_OFF); OP.end(b);
+    OP.get(b, 8); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.tee(b, 6);
+    OP.ld32(b, 4); OP.get(b, 6); OP.ld32(b, 0); OP.tee(b, 6); OP.sub(b); OP.get(b, 1); OP.eq(b);
     OP.if_(b);
-    emitInlineEq(b, 9, 0, 1);
+    emitInlineEq(b, 6, 0, 1);
     OP.if_(b);
-    OP.get(b, 10); OP.i32(b, 0x01); OP.eq(b);
-    OP.if_(b); OP.i32(b, REG_PRED_A); OP.get(b, 11); OP.i32(b, 1); OP.add(b); OP.st32(b); OP.end(b);
-    OP.i32(b, ID_POS_B); OP.get(b, 8); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.get(b, 2); OP.st16(b);
-    OP.i32(b, ID_FLAGS); OP.get(b, 8); OP.add(b);
-    OP.get(b, 10); OP.get(b, 10); OP.i32(b, 0x10); OP.and(b); OP.i32(b, 1); OP.shl(b); OP.or(b); OP.i32(b, 0x10); OP.or(b);
+    OP.get(b, 7); OP.i32(b, 0x01); OP.eq(b);
+    OP.if_(b); OP.i32(b, REG_PRED_A); OP.get(b, 8); OP.i32(b, 1); OP.add(b); OP.st32(b); OP.end(b);
+    OP.get(b, 7); OP.i32(b, 0x30); OP.and(b); OP.i32(b, 0x30); OP.ne(b);
+    OP.if_(b);
+    OP.i32(b, ID_POS_B); OP.get(b, 5); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.get(b, 2); OP.st16(b);
+    OP.i32(b, ID_FLAGS); OP.get(b, 5); OP.add(b);
+    OP.get(b, 7); OP.get(b, 7); OP.i32(b, 0x10); OP.and(b); OP.i32(b, 1); OP.shl(b); OP.or(b); OP.i32(b, 0x10); OP.or(b);
     OP.st8(b);
-    OP.get(b, 8); OP.ret(b);
+    OP.end(b);
+    OP.get(b, 5); OP.ret(b);
     OP.end(b);
     OP.end(b);
     OP.end(b);
 
-    OP.get(b, 4); OP.i32(b, 1); OP.add(b); OP.i32(b, 0xffff); OP.and(b); OP.set(b, 4);
+    OP.get(b, 3); OP.i32(b, 1); OP.add(b); OP.i32(b, 0xffff); OP.and(b); OP.set(b, 3);
     OP.br(b, 0);
     OP.end(b); OP.end(b);
     OP.i32(b, -1);
-    funcs.push(encodeFunc([I64, I32, I32, I32, I32, I32, I32, I32, I32, I32], b));
+    funcs.push(encodeFunc([I32, I32, I32, I32, I32, I32, I32, I32], b));
   }
 
-  // 9: emitChange(dels=0, ins=1) -> void
+  // 9: emitChange(dels=0, ins=1) -> void (Packed 8-byte CHG_BASE: 4 x u16 [o, p, del, ins])
   {
     const b = [];
     OP.get(b, 0); OP.get(b, 1); OP.or(b); OP.eqz(b);
@@ -627,13 +578,13 @@ function buildWasmBytes() {
     OP.i32(b, REG_CUR_P); OP.ld32(b); OP.set(b, 5);
     OP.i32(b, REG_CHG_CNT); OP.ld32(b); OP.tee(b, 2);
     OP.if_(b);
-    OP.i32(b, CHG_BASE); OP.get(b, 2); OP.i32(b, 1); OP.sub(b); OP.i32(b, 4); OP.shl(b); OP.add(b); OP.tee(b, 3);
-    OP.ld32(b, 0); OP.get(b, 3); OP.ld32(b, 8); OP.add(b); OP.get(b, 4); OP.eq(b);
-    OP.get(b, 3); OP.ld32(b, 4); OP.get(b, 3); OP.ld32(b, 12); OP.add(b); OP.get(b, 5); OP.eq(b);
+    OP.i32(b, CHG_BASE); OP.get(b, 2); OP.i32(b, 1); OP.sub(b); OP.i32(b, 3); OP.shl(b); OP.add(b); OP.tee(b, 3);
+    OP.ld16u(b, 0); OP.get(b, 3); OP.ld16u(b, 4); OP.add(b); OP.get(b, 4); OP.eq(b);
+    OP.get(b, 3); OP.ld16u(b, 2); OP.get(b, 3); OP.ld16u(b, 6); OP.add(b); OP.get(b, 5); OP.eq(b);
     OP.and(b);
     OP.if_(b);
-    OP.get(b, 3); OP.get(b, 3); OP.ld32(b, 8); OP.get(b, 0); OP.add(b); OP.st32(b, 8);
-    OP.get(b, 3); OP.get(b, 3); OP.ld32(b, 12); OP.get(b, 1); OP.add(b); OP.st32(b, 12);
+    OP.get(b, 3); OP.get(b, 3); OP.ld16u(b, 4); OP.get(b, 0); OP.add(b); OP.st16(b, 4);
+    OP.get(b, 3); OP.get(b, 3); OP.ld16u(b, 6); OP.get(b, 1); OP.add(b); OP.st16(b, 6);
     OP.i32(b, REG_CUR_O); OP.get(b, 4); OP.get(b, 0); OP.add(b); OP.st32(b);
     OP.i32(b, REG_CUR_P); OP.get(b, 5); OP.get(b, 1); OP.add(b); OP.st32(b);
     OP.i32(b, REG_TOT_DEL); OP.i32(b, REG_TOT_DEL); OP.ld32(b); OP.get(b, 0); OP.add(b); OP.st32(b);
@@ -643,11 +594,11 @@ function buildWasmBytes() {
     OP.end(b);
     OP.get(b, 2); OP.i32(b, MAX_CHANGES); OP.ge_u(b);
     OP.if_(b); OP.i32(b, REG_ERR); OP.i32(b, 1); OP.st32(b); OP.ret(b); OP.end(b);
-    OP.i32(b, CHG_BASE); OP.get(b, 2); OP.i32(b, 4); OP.shl(b); OP.add(b); OP.tee(b, 3);
-    OP.get(b, 4); OP.st32(b, 0);
-    OP.get(b, 3); OP.get(b, 5); OP.st32(b, 4);
-    OP.get(b, 3); OP.get(b, 0); OP.st32(b, 8);
-    OP.get(b, 3); OP.get(b, 1); OP.st32(b, 12);
+    OP.i32(b, CHG_BASE); OP.get(b, 2); OP.i32(b, 3); OP.shl(b); OP.add(b); OP.tee(b, 3);
+    OP.get(b, 4); OP.st16(b, 0);
+    OP.get(b, 3); OP.get(b, 5); OP.st16(b, 2);
+    OP.get(b, 3); OP.get(b, 0); OP.st16(b, 4);
+    OP.get(b, 3); OP.get(b, 1); OP.st16(b, 6);
     OP.i32(b, REG_CHG_CNT); OP.get(b, 2); OP.i32(b, 1); OP.add(b); OP.st32(b);
     OP.i32(b, REG_CUR_O); OP.get(b, 4); OP.get(b, 0); OP.add(b); OP.st32(b);
     OP.i32(b, REG_CUR_P); OP.get(b, 5); OP.get(b, 1); OP.add(b); OP.st32(b);
@@ -656,17 +607,15 @@ function buildWasmBytes() {
     funcs.push(encodeFunc([I32, I32, I32, I32], b));
   }
 
-  // 10: myersGap(a0=0, a1=1, b0=2, b1=3) -> i32 (0=ok, 1=fallback)
-  // Reads L1-resident ID_FLAGS (40 KiB!) + pure-insert/delete fast paths!
+  // 10: myersGap(a0=0, a1=1, b0=2, b1=3) -> i32 (Dead-Peel + LT_U-Myers with SENTINEL=-0x40000000!)
   {
     const b = [];
-    // Pure insert / pure delete O(1) fast paths!
     OP.get(b, 0); OP.get(b, 1); OP.eq(b);
     OP.if_(b); OP.i32(b, 0); OP.get(b, 3); OP.get(b, 2); OP.sub(b); OP.call(b, F_EMIT); OP.i32(b, REG_ERR); OP.ld32(b); OP.ret(b); OP.end(b);
     OP.get(b, 2); OP.get(b, 3); OP.eq(b);
     OP.if_(b); OP.get(b, 1); OP.get(b, 0); OP.sub(b); OP.i32(b, 0); OP.call(b, F_EMIT); OP.i32(b, REG_ERR); OP.ld32(b); OP.ret(b); OP.end(b);
 
-    // Looped O(1) Dead-Prefix + Common-Prefix stripping (100% exact Myers tie-break!)
+    // Looped O(1) Dead-Prefix + Common-Prefix stripping
     OP.block(b); OP.loop(b);
     OP.i32(b, 0); OP.set(b, 5);
     OP.block(b); OP.loop(b);
@@ -754,8 +703,8 @@ function buildWasmBytes() {
     OP.get(b, 11); OP.i32(b, 1); OP.add(b); OP.set(b, 12);
     OP.i32(b, MYERS_V); OP.get(b, 12); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.tee(b, 29);
     OP.i32(b, -1); OP.st32(b, 0);
-    OP.get(b, 29); OP.i32(b, 4); OP.sub(b); OP.i32(b, -2); OP.st32(b, 0);
-    OP.get(b, 29); OP.i32(b, -2); OP.st32(b, 4);
+    OP.get(b, 29); OP.i32(b, 4); OP.sub(b); OP.i32(b, MYERS_SENTINEL); OP.st32(b, 0);
+    OP.get(b, 29); OP.i32(b, MYERS_SENTINEL); OP.st32(b, 4);
     OP.i32(b, MYERS_H); OP.get(b, 12); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.i32(b, 0); OP.st32(b);
     OP.i32(b, REG_NODE_LEN); OP.i32(b, 1); OP.st32(b);
     OP.i32(b, 0); OP.set(b, 26);
@@ -789,8 +738,8 @@ function buildWasmBytes() {
     OP.i32(b, 1); OP.set(b, 13);
     OP.block(b); OP.loop(b);
     OP.get(b, 13); OP.get(b, 11); OP.gt_s(b); OP.br_if(b, 1);
-    OP.i32(b, MYERS_V); OP.get(b, 12); OP.get(b, 13); OP.sub(b); OP.i32(b, 1); OP.sub(b); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.i32(b, -2); OP.st32(b);
-    OP.i32(b, MYERS_V); OP.get(b, 12); OP.get(b, 13); OP.add(b); OP.i32(b, 1); OP.add(b); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.i32(b, -2); OP.st32(b);
+    OP.i32(b, MYERS_V); OP.get(b, 12); OP.get(b, 13); OP.sub(b); OP.i32(b, 1); OP.sub(b); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.i32(b, MYERS_SENTINEL); OP.st32(b);
+    OP.i32(b, MYERS_V); OP.get(b, 12); OP.get(b, 13); OP.add(b); OP.i32(b, 1); OP.add(b); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.i32(b, MYERS_SENTINEL); OP.st32(b);
 
     OP.i32(b, 0); OP.get(b, 13); OP.sub(b); OP.set(b, 14);
     OP.block(b); OP.loop(b);
@@ -799,25 +748,23 @@ function buildWasmBytes() {
     OP.get(b, 12); OP.get(b, 14); OP.add(b); OP.set(b, 15);
     OP.i32(b, MYERS_V); OP.get(b, 15); OP.i32(b, 1); OP.sub(b); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.tee(b, 29);
     OP.ld32(b); OP.set(b, 16);
-    OP.get(b, 29); OP.i32(b, -2); OP.st32(b);
+    OP.get(b, 29); OP.i32(b, MYERS_SENTINEL); OP.st32(b);
     OP.i32(b, MYERS_H); OP.get(b, 15); OP.i32(b, 1); OP.sub(b); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.ld32(b); OP.set(b, 17);
     OP.i32(b, MYERS_V); OP.get(b, 15); OP.i32(b, 1); OP.add(b); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.ld32(b); OP.set(b, 18);
     OP.i32(b, MYERS_H); OP.get(b, 15); OP.i32(b, 1); OP.add(b); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.ld32(b); OP.set(b, 19);
 
-    OP.get(b, 16); OP.i32(b, -2); OP.ne(b);
-    OP.get(b, 16); OP.i32(b, 1); OP.add(b); OP.get(b, 9); OP.lt_s(b); OP.and(b);
-    OP.if_(b, I32); OP.get(b, 16); OP.i32(b, 1); OP.add(b);
-    OP.else_(b); OP.i32(b, -2); OP.end(b); OP.set(b, 20);
+    // LT_U-Myers: single unsigned lt_u checks BOTH != SENTINEL AND bounds!
+    OP.get(b, 16); OP.i32(b, 1); OP.add(b); OP.tee(b, 20); OP.get(b, 9); OP.lt_u(b);
+    OP.eqz(b); OP.if_(b); OP.i32(b, MYERS_SENTINEL); OP.set(b, 20); OP.end(b);
 
-    OP.get(b, 18); OP.i32(b, -2); OP.ne(b);
-    OP.get(b, 18); OP.get(b, 14); OP.sub(b); OP.get(b, 10); OP.lt_s(b); OP.and(b);
+    OP.get(b, 18); OP.get(b, 14); OP.sub(b); OP.get(b, 10); OP.lt_u(b);
     OP.if_(b, I32); OP.get(b, 18);
-    OP.else_(b); OP.i32(b, -2); OP.end(b); OP.set(b, 21);
+    OP.else_(b); OP.i32(b, MYERS_SENTINEL); OP.end(b); OP.set(b, 21);
 
-    OP.get(b, 20); OP.i32(b, -2); OP.eq(b);
-    OP.get(b, 21); OP.i32(b, -2); OP.eq(b); OP.and(b);
+    OP.get(b, 20); OP.i32(b, MYERS_SENTINEL); OP.eq(b);
+    OP.get(b, 21); OP.i32(b, MYERS_SENTINEL); OP.eq(b); OP.and(b);
     OP.if_(b);
-    OP.i32(b, MYERS_V); OP.get(b, 15); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.i32(b, -2); OP.st32(b);
+    OP.i32(b, MYERS_V); OP.get(b, 15); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.i32(b, MYERS_SENTINEL); OP.st32(b);
     OP.get(b, 14); OP.i32(b, 2); OP.add(b); OP.set(b, 14);
     OP.br(b, 1);
     OP.end(b);
@@ -896,124 +843,182 @@ function buildWasmBytes() {
   }
 
   // 11: scanOldAndInternA(p=0, end=1) -> nextPos (-1 need more, -2 fallback)
-  // SINGLE-COPY 64B SIMD128 i64-bitmask-drain + L1-hot SoA intern + inline <=16B eq + ONLY 4 v128 locals!
-  // Scalar tail calls F_INTERN_A_TAIL -> ZERO code duplication!
+  // Adaptive LF (lean 5-op 64B SIMD) vs CRLF (CRLF-immune 64B SIMD) + 128KB u16 L2-HT + 16b SInfo.tag!
   // Locals:
-  //   i32: 2=lineIdx, 3=offPtr, 4=arrPtr, 5=lineStart, 6=lineEnd, 7=lineLen, 8=bsPos, 9=ch,
-  //        10=bit, 11=gen8, 12=nextId, 13=slot, 14=tagHi16, 15=htPtr, 16=word, 17=id, 18=p1/addr, 19=s1, 20=s2
-  //   i64: 21=mask64, 22=h64
-  //   v128: 23=vBS, 24=vQ, 25=vTmp, 26=vQAcc
+  //   i32: 2=lineIdx, 3=offPtr, 4=arrPtr, 5=lineStart, 6=lineEnd, 7=lineLen, 8=bsPos/tagShift, 9=ch/sinfo,
+  //        10=bit, 11=nextId, 12=slot, 13=htPtr, 14=id, 15=p1, 16=offRef, 17=isCRLF, 18=qTmp
+  //   i64: 19=mask64
+  //   v128: 20=vBS, 21=vQ, 22=vN, 23=vR, 24=vCur, 25=vNxt, 26=vBsEq, 27=vIsN, 28=vStop
   {
     const b = [];
-    OP.i32(b, REG_GEN); OP.ld32(b); OP.i32(b, 1); OP.add(b); OP.tee(b, 11);
-    OP.i32(b, 255); OP.ge_u(b);
+    OP.i32(b, REG_GEN); OP.ld32(b);
     OP.if_(b);
-    OP.i32(b, HT_BASE); OP.i32(b, 0); OP.i32(b, 65536 * 4); OP.mfill(b);
-    OP.i32(b, 1); OP.set(b, 11);
+    OP.i32(b, HT_BASE); OP.i32(b, 0); OP.i32(b, 65536 * 2); OP.mfill(b);
+    OP.else_(b);
+    OP.i32(b, REG_GEN); OP.i32(b, 1); OP.st32(b);
     OP.end(b);
-    OP.i32(b, REG_GEN); OP.get(b, 11); OP.st32(b);
-    OP.get(b, 11); OP.i32(b, 24); OP.shl(b); OP.set(b, 11); // gen24 = gen8 << 24 (zero-shift HT tags!)
-    OP.i32(b, 1); OP.set(b, 12);
+    OP.i32(b, 1); OP.set(b, 11);
+
+    // Peek first escape in first 256 bytes to classify LF vs CRLF in ~50ns!
+    OP.i32(b, 0); OP.set(b, 17);
+    OP.get(b, 0); OP.set(b, 18);
+    OP.get(b, 0); OP.i32(b, 256); OP.add(b); OP.set(b, 6);
+    OP.get(b, 1); OP.i32(b, 2); OP.sub(b); OP.tee(b, 7);
+    OP.get(b, 6); OP.lt_s(b); OP.if_(b); OP.get(b, 7); OP.set(b, 6); OP.end(b);
+    OP.block(b); OP.loop(b);
+    OP.get(b, 18); OP.get(b, 6); OP.ge_s(b); OP.br_if(b, 1);
+    OP.get(b, 18); OP.ld8u(b); OP.tee(b, 9);
+    OP.i32(b, 0x22); OP.eq(b); OP.br_if(b, 1);
+    OP.get(b, 9); OP.i32(b, 0x5c); OP.eq(b);
+    OP.if_(b);
+    OP.get(b, 18); OP.ld8u(b, 1); OP.i32(b, 0x72); OP.eq(b);
+    OP.if_(b); OP.i32(b, 1); OP.set(b, 17); OP.end(b);
+    OP.br(b, 2);
+    OP.end(b);
+    OP.get(b, 18); OP.i32(b, 1); OP.add(b); OP.set(b, 18);
+    OP.br(b, 0);
+    OP.end(b); OP.end(b);
+    OP.i32(b, REG_IS_CRLF); OP.get(b, 17); OP.st32(b);
 
     OP.i32(b, 0); OP.set(b, 2);
     OP.i32(b, OLD_OFF); OP.tee(b, 3); OP.get(b, 0); OP.st32(b);
     OP.i32(b, ARR_A); OP.set(b, 4);
     OP.get(b, 0); OP.set(b, 5);
-    OP.i32(b, 0x5c); OP.i8x16_splat(b); OP.set(b, 23);
-    OP.i32(b, 0x22); OP.i8x16_splat(b); OP.set(b, 24);
+    OP.i32(b, 0x5c); OP.i8x16_splat(b); OP.set(b, 20); // '\\'
+    OP.i32(b, 0x22); OP.i8x16_splat(b); OP.set(b, 21); // '"'
 
-    // 64B SIMD128 main loop (4 v128 locals -> ZERO spills; SINGLE copy of intern!)
-    OP.block(b); OP.loop(b);
-    OP.get(b, 0); OP.i32(b, 64); OP.add(b); OP.get(b, 1); OP.gt_u(b); OP.br_if(b, 1);
-    OP.get(b, 0); OP.v128_load(b, 0); OP.tee(b, 25); OP.get(b, 24); OP.i8x16_eq(b); OP.set(b, 26);
-    OP.get(b, 25); OP.get(b, 23); OP.i8x16_eq(b); OP.i8x16_bitmask(b); OP.ext64u(b); OP.set(b, 21);
+    // Inline intern body (expects lineStart=5, lineEnd=6, lineLen=7 already set!):
+    const emitInternAInline = () => {
+      OP.get(b, 7); OP.i32(b, 65530); OP.ge_u(b);
+      OP.if_(b); OP.i32(b, -2); OP.ret(b); OP.end(b);
+      OP.get(b, 3); OP.i32(b, 4); OP.add(b); OP.tee(b, 3); OP.get(b, 6); OP.st32(b);
+      emitSlotAndTag(b, 5, 7, 12, 8);
+      OP.block(b); OP.loop(b);
+      OP.i32(b, HT_BASE); OP.get(b, 12); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.tee(b, 13);
+      OP.ld16u(b); OP.tee(b, 14);
+      OP.eqz(b);
+      OP.if_(b);
+      OP.get(b, 11); OP.i32(b, MAX_IDS); OP.ge_u(b);
+      OP.if_(b); OP.i32(b, -2); OP.ret(b); OP.end(b);
+      OP.get(b, 11); OP.set(b, 14);
+      OP.get(b, 11); OP.i32(b, 1); OP.add(b); OP.set(b, 11);
+      OP.get(b, 13); OP.get(b, 14); OP.st16(b);
+      OP.i32(b, ID_FLAGS); OP.get(b, 14); OP.add(b); OP.i32(b, 0x01); OP.st8(b);
+      OP.i32(b, ID_SINFO); OP.get(b, 14); OP.i32(b, 2); OP.shl(b); OP.add(b);
+      OP.get(b, 8); OP.get(b, 2); OP.or(b); OP.st32(b);
+      OP.br(b, 2);
+      OP.end(b);
+      OP.i32(b, ID_SINFO); OP.get(b, 14); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.ld32(b); OP.tee(b, 9);
+      OP.i32(b, 0xffff0000); OP.and(b); OP.get(b, 8); OP.eq(b);
+      OP.if_(b);
+      OP.i32(b, OLD_OFF); OP.get(b, 9); OP.i32(b, 0xffff); OP.and(b); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.tee(b, 16);
+      OP.ld32(b, 4); OP.get(b, 16); OP.ld32(b, 0); OP.tee(b, 15); OP.sub(b); OP.get(b, 7); OP.eq(b);
+      OP.if_(b);
+      emitInlineEq(b, 15, 5, 7);
+      OP.if_(b);
+      OP.i32(b, ID_FLAGS); OP.get(b, 14); OP.add(b); OP.tee(b, 16); OP.ld8u(b); OP.i32(b, 1); OP.eq(b);
+      OP.if_(b); OP.get(b, 16); OP.i32(b, 3); OP.st8(b); OP.end(b);
+      OP.br(b, 4);
+      OP.end(b);
+      OP.end(b);
+      OP.end(b);
+      OP.get(b, 12); OP.i32(b, 1); OP.add(b); OP.i32(b, 0xffff); OP.and(b); OP.set(b, 12);
+      OP.br(b, 0);
+      OP.end(b); OP.end(b);
+      OP.get(b, 4); OP.get(b, 14); OP.st16(b);
+      OP.get(b, 4); OP.i32(b, 2); OP.add(b); OP.set(b, 4);
+      OP.get(b, 2); OP.i32(b, 1); OP.add(b); OP.set(b, 2);
+      OP.get(b, 6); OP.set(b, 5);
+    };
 
-    OP.get(b, 0); OP.v128_load(b, 16); OP.tee(b, 25); OP.get(b, 24); OP.i8x16_eq(b); OP.get(b, 26); OP.v128_or(b); OP.set(b, 26);
-    OP.get(b, 21); OP.get(b, 25); OP.get(b, 23); OP.i8x16_eq(b); OP.i8x16_bitmask(b); OP.ext64u(b); OP.i64(b, 16n); OP.shl64(b); OP.or64(b); OP.set(b, 21);
-
-    OP.get(b, 0); OP.v128_load(b, 32); OP.tee(b, 25); OP.get(b, 24); OP.i8x16_eq(b); OP.get(b, 26); OP.v128_or(b); OP.set(b, 26);
-    OP.get(b, 21); OP.get(b, 25); OP.get(b, 23); OP.i8x16_eq(b); OP.i8x16_bitmask(b); OP.ext64u(b); OP.i64(b, 32n); OP.shl64(b); OP.or64(b); OP.set(b, 21);
-
-    OP.get(b, 0); OP.v128_load(b, 48); OP.tee(b, 25); OP.get(b, 24); OP.i8x16_eq(b); OP.get(b, 26); OP.v128_or(b); OP.i8x16_bitmask(b); OP.br_if(b, 1);
-    OP.get(b, 21); OP.get(b, 25); OP.get(b, 23); OP.i8x16_eq(b); OP.i8x16_bitmask(b); OP.ext64u(b); OP.i64(b, 48n); OP.shl64(b); OP.or64(b); OP.tee(b, 21);
-
-    OP.eqz64(b);
+    OP.get(b, 17);
     OP.if_(b);
+    // === PATH A: CRLF-IMMUNE 64B SIMD128 ===
+    OP.i32(b, 0x6e); OP.i8x16_splat(b); OP.set(b, 22); // 'n'
+    OP.i32(b, 0x72); OP.i8x16_splat(b); OP.set(b, 23); // 'r'
+    const emitLaneCRLF = (off, first) => {
+      OP.get(b, 0); OP.v128_load(b, off); OP.tee(b, 24);
+      OP.get(b, 21); OP.i8x16_eq(b);
+      OP.get(b, 24); OP.get(b, 20); OP.i8x16_eq(b); OP.tee(b, 26);
+      OP.get(b, 0); OP.v128_load(b, off + 1); OP.tee(b, 25);
+      OP.get(b, 22); OP.i8x16_eq(b); OP.tee(b, 27);
+      OP.get(b, 25); OP.get(b, 23); OP.i8x16_eq(b);
+      OP.v128_or(b); OP.v128_andnot(b); OP.v128_or(b);
+      if (first) OP.set(b, 28);
+      else { OP.get(b, 28); OP.v128_or(b); OP.set(b, 28); }
+      OP.get(b, 26); OP.get(b, 27); OP.v128_and(b); OP.i8x16_bitmask(b); OP.ext64u(b);
+      if (off === 0) OP.set(b, 19);
+      else { OP.i64(b, BigInt(off)); OP.shl64(b); OP.get(b, 19); OP.or64(b); OP.set(b, 19); }
+    };
+    OP.block(b); OP.loop(b);
+    OP.get(b, 0); OP.i32(b, 65); OP.add(b); OP.get(b, 1); OP.gt_u(b); OP.br_if(b, 1);
+    emitLaneCRLF(0, true);
+    emitLaneCRLF(16, false);
+    emitLaneCRLF(32, false);
+    emitLaneCRLF(48, false);
+    OP.get(b, 28); OP.i8x16_bitmask(b); OP.br_if(b, 1);
+    OP.get(b, 19); OP.eqz64(b);
+    OP.if_(b); OP.get(b, 0); OP.i32(b, 64); OP.add(b); OP.set(b, 0); OP.br(b, 1); OP.end(b);
+    OP.block(b); OP.loop(b);
+    OP.get(b, 19); OP.ctz64(b); OP.wrap32(b); OP.set(b, 10);
+    OP.get(b, 2); OP.i32(b, MAX_LINES); OP.ge_u(b); OP.if_(b); OP.i32(b, -2); OP.ret(b); OP.end(b);
+    OP.get(b, 0); OP.get(b, 10); OP.add(b); OP.i32(b, 2); OP.add(b); OP.tee(b, 6);
+    OP.get(b, 5); OP.sub(b); OP.set(b, 7);
+    emitInternAInline();
+    OP.get(b, 19); OP.get(b, 19); OP.i64(b, 1n); OP.sub64(b); OP.and64(b); OP.tee(b, 19);
+    OP.eqz64(b); OP.eqz(b); OP.br_if(b, 0);
+    OP.end(b); OP.end(b);
     OP.get(b, 0); OP.i32(b, 64); OP.add(b); OP.set(b, 0);
-    OP.br(b, 1);
-    OP.end(b);
-
-    // Drain mask64: SINGLE copy of L1-hot SoA intern!
-    OP.block(b); OP.loop(b);
-    OP.get(b, 21); OP.ctz64(b); OP.wrap32(b); OP.tee(b, 10);
-    OP.get(b, 0); OP.add(b); OP.tee(b, 8);
-    OP.i32(b, 1); OP.add(b); OP.tee(b, 9);
-    OP.get(b, 1); OP.ge_u(b);
-    OP.if_(b); OP.i32(b, -1); OP.ret(b); OP.end(b);
-    OP.get(b, 9); OP.ld8u(b); OP.tee(b, 9);
-    OP.i32(b, 0x6e); OP.eq(b);
-    OP.if_(b);
-    OP.get(b, 2); OP.i32(b, MAX_LINES); OP.ge_u(b);
-    OP.if_(b); OP.i32(b, -2); OP.ret(b); OP.end(b);
-    OP.get(b, 8); OP.i32(b, 2); OP.add(b); OP.tee(b, 6); OP.get(b, 5); OP.sub(b); OP.tee(b, 7);
-    OP.i32(b, 65530); OP.ge_u(b);
-    OP.if_(b); OP.i32(b, -2); OP.ret(b); OP.end(b);
-    OP.get(b, 3); OP.i32(b, 4); OP.add(b); OP.tee(b, 3); OP.get(b, 6); OP.st32(b);
-    emitHash64(b, 5, 7, 22);
-    OP.get(b, 22); OP.wrap32(b); OP.tee(b, 19);
-    OP.i32(b, 0xffff); OP.and(b); OP.set(b, 13);
-    OP.get(b, 11); OP.get(b, 19); OP.i32(b, 0x00ff0000); OP.and(b); OP.or(b); OP.set(b, 14);
-    OP.block(b); OP.loop(b);
-    OP.i32(b, HT_BASE); OP.get(b, 13); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.tee(b, 15);
-    OP.ld32(b); OP.tee(b, 16);
-    OP.get(b, 11); OP.xor(b); OP.i32(b, 0x01000000); OP.ge_u(b);
-    OP.if_(b);
-    OP.get(b, 12); OP.i32(b, MAX_IDS); OP.ge_u(b);
-    OP.if_(b); OP.i32(b, -2); OP.ret(b); OP.end(b);
-    OP.get(b, 12); OP.set(b, 17);
-    OP.get(b, 12); OP.i32(b, 1); OP.add(b); OP.set(b, 12);
-    OP.get(b, 15); OP.get(b, 14); OP.get(b, 17); OP.or(b); OP.st32(b);
-    OP.i32(b, ID_FLAGS); OP.get(b, 17); OP.add(b); OP.i32(b, 0x01); OP.st8(b);
-    OP.i32(b, ID_POS_A); OP.get(b, 17); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.get(b, 2); OP.st16(b);
-    OP.br(b, 2);
-    OP.end(b);
-    OP.get(b, 16); OP.get(b, 14); OP.xor(b); OP.tee(b, 17); OP.i32(b, 0x10000); OP.lt_u(b);
-    OP.if_(b);
-    OP.i32(b, OLD_OFF); OP.i32(b, ID_POS_A); OP.get(b, 17); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.ld16u(b); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.tee(b, 19);
-    OP.ld32(b, 4); OP.get(b, 19); OP.ld32(b, 0); OP.tee(b, 18); OP.sub(b); OP.get(b, 7); OP.eq(b);
-    OP.if_(b);
-    emitInlineEq(b, 18, 5, 7);
-    OP.if_(b);
-    OP.i32(b, ID_FLAGS); OP.get(b, 17); OP.add(b); OP.i32(b, 3); OP.st8(b);
-    OP.br(b, 4);
-    OP.end(b);
-    OP.end(b);
-    OP.end(b);
-    OP.get(b, 13); OP.i32(b, 1); OP.add(b); OP.i32(b, 0xffff); OP.and(b); OP.set(b, 13);
     OP.br(b, 0);
     OP.end(b); OP.end(b);
-    OP.get(b, 4); OP.get(b, 17); OP.st16(b);
-    OP.get(b, 4); OP.i32(b, 2); OP.add(b); OP.set(b, 4);
-    OP.get(b, 2); OP.i32(b, 1); OP.add(b); OP.set(b, 2);
-    OP.get(b, 6); OP.set(b, 5);
+
+    OP.else_(b);
+    // === PATH B: ULTRA-LEAN 5-OP 64B SIMD128 FOR LF TEXTS (75% OF CASES!) ===
+    const emitLaneLF = (off) => {
+      OP.get(b, 0); OP.v128_load(b, off); OP.tee(b, 24);
+      OP.get(b, 21); OP.i8x16_eq(b);
+      OP.get(b, 24); OP.get(b, 20); OP.i8x16_eq(b);
+      OP.v128_or(b); OP.i8x16_bitmask(b); OP.ext64u(b);
+      if (off === 0) OP.set(b, 19);
+      else { OP.i64(b, BigInt(off)); OP.shl64(b); OP.get(b, 19); OP.or64(b); OP.set(b, 19); }
+    };
+    OP.block(b); OP.loop(b);
+    OP.get(b, 0); OP.i32(b, 65); OP.add(b); OP.get(b, 1); OP.gt_u(b); OP.br_if(b, 1);
+    emitLaneLF(0);
+    emitLaneLF(16);
+    emitLaneLF(32);
+    emitLaneLF(48);
+    OP.get(b, 19); OP.eqz64(b);
+    OP.if_(b); OP.get(b, 0); OP.i32(b, 64); OP.add(b); OP.set(b, 0); OP.br(b, 1); OP.end(b);
+    OP.block(b); OP.loop(b);
+    OP.get(b, 19); OP.ctz64(b); OP.wrap32(b); OP.set(b, 10);
+    OP.get(b, 0); OP.get(b, 10); OP.add(b); OP.tee(b, 18);
+    OP.ld8u(b); OP.i32(b, 0x22); OP.eq(b);
+    OP.if_(b); OP.get(b, 18); OP.set(b, 0); OP.br(b, 4); OP.end(b);
+    OP.get(b, 18); OP.ld8u(b, 1); OP.tee(b, 9);
+    OP.i32(b, 0x6e); OP.eq(b);
+    OP.if_(b);
+    OP.get(b, 2); OP.i32(b, MAX_LINES); OP.ge_u(b); OP.if_(b); OP.i32(b, -2); OP.ret(b); OP.end(b);
+    OP.get(b, 18); OP.i32(b, 2); OP.add(b); OP.tee(b, 6);
+    OP.get(b, 5); OP.sub(b); OP.set(b, 7);
+    emitInternAInline();
     OP.else_(b);
     OP.get(b, 9); OP.i32(b, 0x72); OP.ne(b);
     OP.if_(b); OP.i32(b, -2); OP.ret(b); OP.end(b);
     OP.end(b);
     OP.get(b, 10); OP.i32(b, 63); OP.eq(b);
-    OP.if_(b); OP.get(b, 8); OP.i32(b, 2); OP.add(b); OP.set(b, 0); OP.br(b, 3); OP.end(b);
-    OP.get(b, 21); OP.get(b, 21); OP.i64(b, 1n); OP.sub64(b); OP.and64(b); OP.tee(b, 21);
+    OP.if_(b); OP.get(b, 18); OP.i32(b, 2); OP.add(b); OP.set(b, 0); OP.br(b, 3); OP.end(b);
+    OP.get(b, 19); OP.get(b, 19); OP.i64(b, 1n); OP.sub64(b); OP.and64(b); OP.tee(b, 19);
     OP.eqz64(b); OP.eqz(b); OP.br_if(b, 0);
     OP.end(b); OP.end(b);
-
     OP.get(b, 0); OP.i32(b, 64); OP.add(b); OP.set(b, 0);
     OP.br(b, 0);
     OP.end(b); OP.end(b);
+    OP.end(b);
 
-    // Sync REG_NEXT_ID before scalar tail calls F_INTERN_A_TAIL!
-    OP.i32(b, REG_NEXT_ID); OP.get(b, 12); OP.st32(b);
+    OP.i32(b, REG_NEXT_ID); OP.get(b, 11); OP.st32(b);
 
-    // Scalar tail (final <64B + closing '"')
+    // Scalar tail (final <65B + closing '"')
     OP.block(b); OP.loop(b);
     OP.get(b, 0); OP.get(b, 1); OP.ge_u(b); OP.br_if(b, 1);
     OP.get(b, 0); OP.ld8u(b); OP.tee(b, 9);
@@ -1024,9 +1029,9 @@ function buildWasmBytes() {
     OP.get(b, 2); OP.i32(b, MAX_LINES); OP.ge_u(b);
     OP.if_(b); OP.i32(b, -2); OP.ret(b); OP.end(b);
     OP.get(b, 3); OP.i32(b, 4); OP.add(b); OP.tee(b, 3); OP.get(b, 0); OP.st32(b);
-    OP.get(b, 5); OP.get(b, 0); OP.get(b, 5); OP.sub(b); OP.get(b, 2); OP.call(b, F_INTERN_A_TAIL); OP.tee(b, 17);
+    OP.get(b, 5); OP.get(b, 0); OP.get(b, 5); OP.sub(b); OP.get(b, 2); OP.call(b, F_INTERN_A_TAIL); OP.tee(b, 14);
     OP.i32(b, 0); OP.lt_s(b); OP.if_(b); OP.i32(b, -2); OP.ret(b); OP.end(b);
-    OP.get(b, 4); OP.get(b, 17); OP.st16(b);
+    OP.get(b, 4); OP.get(b, 14); OP.st16(b);
     OP.get(b, 2); OP.i32(b, 1); OP.add(b); OP.set(b, 2);
     OP.end(b);
     OP.i32(b, REG_OLD_N); OP.get(b, 2); OP.st32(b);
@@ -1043,9 +1048,9 @@ function buildWasmBytes() {
     OP.if_(b); OP.i32(b, -2); OP.ret(b); OP.end(b);
     OP.get(b, 0); OP.i32(b, 2); OP.add(b); OP.tee(b, 6); OP.set(b, 0);
     OP.get(b, 3); OP.i32(b, 4); OP.add(b); OP.tee(b, 3); OP.get(b, 6); OP.st32(b);
-    OP.get(b, 5); OP.get(b, 6); OP.get(b, 5); OP.sub(b); OP.get(b, 2); OP.call(b, F_INTERN_A_TAIL); OP.tee(b, 17);
+    OP.get(b, 5); OP.get(b, 6); OP.get(b, 5); OP.sub(b); OP.get(b, 2); OP.call(b, F_INTERN_A_TAIL); OP.tee(b, 14);
     OP.i32(b, 0); OP.lt_s(b); OP.if_(b); OP.i32(b, -2); OP.ret(b); OP.end(b);
-    OP.get(b, 4); OP.get(b, 17); OP.st16(b);
+    OP.get(b, 4); OP.get(b, 14); OP.st16(b);
     OP.get(b, 4); OP.i32(b, 2); OP.add(b); OP.set(b, 4);
     OP.get(b, 2); OP.i32(b, 1); OP.add(b); OP.set(b, 2);
     OP.get(b, 6); OP.set(b, 5);
@@ -1060,27 +1065,29 @@ function buildWasmBytes() {
     OP.end(b); OP.end(b);
     OP.i32(b, -1);
     funcs.push(encodeFunc([
-      ...new Array(19).fill(I32),
-      I64, I64,
-      V128, V128, V128, V128,
+      ...new Array(17).fill(I32),
+      I64,
+      ...new Array(9).fill(V128),
     ], b));
   }
 
   // 12: scanNewAndSpanSyncB(p=0, end=1, oldN=2) -> nextPos (-1 need more, -2 fallback)
-  // FUSED 1-pass 64B SIMD128 Span-Sync directly against old + pointer-incremented copy to L1-hot ID_FLAGS + L2-hot ID_POS!
+  // 128B SIMD128 Block-Sync + Bulk mcopy ARR_B + SIMD i32x4 NEW_OFF + Adaptive LF/CRLF Fast Path 2!
   // Locals:
-  //   i32: 3=j, 4=predA, 5=aLim, 6=aMaxBytes, 7=bOffPtr, 8=arrBPtr, 9=aOffPtr, 10=aOff,
-  //        11=avail/tmp, 12=k/len, 13=aLimBytes/q, 14=id, 15=arrAPtr/addr, 16=flags, 17=moved/ch, 18=aNext/lineEnd, 19=hasNL
-  //   v128: 20=vBS, 21=vQ, 22=vChunk
+  //   i32: 3=j, 4=predA, 5=aLim, 6=aMaxBytes, 7=bOffPtr, 8=arrBPtr, 9=aOffPtr, 10=aOff/aOffStart,
+  //        11=avail/tmp, 12=pB/len, 13=pA/q, 14=id, 15=arrAPtr/addr, 16=flags, 17=cnt/ch, 18=aEndPtr/lineEnd, 19=delta/hasNL, 20=pAEnd, 21=isCRLF
+  //   v128: 22=vBS, 23=vQ, 24=vR, 25=vCur, 26=vDelta
   {
     const b = [];
     OP.i32(b, 0); OP.set(b, 3);
     OP.i32(b, 0); OP.set(b, 4);
     OP.i32(b, REG_PRED_A); OP.i32(b, 0); OP.st32(b);
+    OP.i32(b, REG_IS_CRLF); OP.ld32(b); OP.set(b, 21);
     OP.i32(b, NEW_OFF); OP.tee(b, 7); OP.get(b, 0); OP.st32(b);
     OP.i32(b, ARR_B); OP.set(b, 8);
-    OP.i32(b, 0x5c); OP.i8x16_splat(b); OP.set(b, 20);
-    OP.i32(b, 0x22); OP.i8x16_splat(b); OP.set(b, 21);
+    OP.i32(b, 0x5c); OP.i8x16_splat(b); OP.set(b, 22);
+    OP.i32(b, 0x22); OP.i8x16_splat(b); OP.set(b, 23);
+    OP.i32(b, 0x72); OP.i8x16_splat(b); OP.set(b, 24);
 
     OP.get(b, 2); OP.set(b, 5);
     OP.get(b, 2);
@@ -1109,7 +1116,7 @@ function buildWasmBytes() {
     OP.get(b, 0); OP.i32(b, 1); OP.add(b); OP.ret(b);
     OP.end(b);
 
-    // FAST PATH 1: 64B/16B SIMD128 Span-Sync directly against old[predA..aLim)!
+    // FAST PATH 1: Single-Pass Fused 64B/16B SIMD128 Block-Sync + f===1 / f<0x13 Skip-Write!
     OP.get(b, 4); OP.get(b, 5); OP.lt_u(b);
     OP.if_(b);
     OP.i32(b, OLD_OFF); OP.get(b, 4); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.tee(b, 9);
@@ -1123,38 +1130,36 @@ function buildWasmBytes() {
     OP.get(b, 10); OP.v128_load(b); OP.get(b, 0); OP.v128_load(b);
     OP.i8x16_eq(b); OP.i8x16_bitmask(b); OP.i32(b, 0xffff); OP.eq(b);
     OP.if_(b);
-    OP.i32(b, 16); OP.set(b, 12);
+    OP.get(b, 0); OP.get(b, 10); OP.sub(b); OP.set(b, 19); // delta = p - aOff
+    OP.get(b, 10); OP.get(b, 11); OP.add(b); OP.set(b, 20); // pAEnd
+    OP.get(b, 10); OP.i32(b, 16); OP.add(b); OP.set(b, 13); // pA
+    OP.get(b, 0); OP.i32(b, 16); OP.add(b); OP.set(b, 12);  // pB
     OP.block(b); OP.loop(b);
-    OP.get(b, 12); OP.i32(b, 64); OP.add(b); OP.get(b, 11); OP.gt_u(b); OP.br_if(b, 1);
-    OP.get(b, 10); OP.get(b, 12); OP.add(b); OP.v128_load(b, 0);
-    OP.get(b, 0); OP.get(b, 12); OP.add(b); OP.v128_load(b, 0); OP.i8x16_eq(b);
-    OP.get(b, 10); OP.get(b, 12); OP.add(b); OP.v128_load(b, 16);
-    OP.get(b, 0); OP.get(b, 12); OP.add(b); OP.v128_load(b, 16); OP.i8x16_eq(b); OP.v128_and(b);
-    OP.get(b, 10); OP.get(b, 12); OP.add(b); OP.v128_load(b, 32);
-    OP.get(b, 0); OP.get(b, 12); OP.add(b); OP.v128_load(b, 32); OP.i8x16_eq(b); OP.v128_and(b);
-    OP.get(b, 10); OP.get(b, 12); OP.add(b); OP.v128_load(b, 48);
-    OP.get(b, 0); OP.get(b, 12); OP.add(b); OP.v128_load(b, 48); OP.i8x16_eq(b); OP.v128_and(b);
+    OP.get(b, 13); OP.i32(b, 64); OP.add(b); OP.get(b, 20); OP.gt_u(b); OP.br_if(b, 1);
+    OP.get(b, 13); OP.v128_load(b, 0); OP.get(b, 12); OP.v128_load(b, 0); OP.i8x16_eq(b);
+    OP.get(b, 13); OP.v128_load(b, 16); OP.get(b, 12); OP.v128_load(b, 16); OP.i8x16_eq(b); OP.v128_and(b);
+    OP.get(b, 13); OP.v128_load(b, 32); OP.get(b, 12); OP.v128_load(b, 32); OP.i8x16_eq(b); OP.v128_and(b);
+    OP.get(b, 13); OP.v128_load(b, 48); OP.get(b, 12); OP.v128_load(b, 48); OP.i8x16_eq(b); OP.v128_and(b);
     OP.i8x16_bitmask(b); OP.i32(b, 0xffff); OP.ne(b); OP.br_if(b, 1);
+    OP.get(b, 13); OP.i32(b, 64); OP.add(b); OP.set(b, 13);
     OP.get(b, 12); OP.i32(b, 64); OP.add(b); OP.set(b, 12);
     OP.br(b, 0);
     OP.end(b); OP.end(b);
     OP.block(b); OP.loop(b);
-    OP.get(b, 12); OP.i32(b, 16); OP.add(b); OP.get(b, 11); OP.gt_u(b); OP.br_if(b, 1);
-    OP.get(b, 10); OP.get(b, 12); OP.add(b); OP.v128_load(b, 0);
-    OP.get(b, 0); OP.get(b, 12); OP.add(b); OP.v128_load(b, 0); OP.i8x16_eq(b);
+    OP.get(b, 13); OP.i32(b, 16); OP.add(b); OP.get(b, 20); OP.gt_u(b); OP.br_if(b, 1);
+    OP.get(b, 13); OP.v128_load(b, 0); OP.get(b, 12); OP.v128_load(b, 0); OP.i8x16_eq(b);
     OP.i8x16_bitmask(b); OP.i32(b, 0xffff); OP.ne(b); OP.br_if(b, 1);
+    OP.get(b, 13); OP.i32(b, 16); OP.add(b); OP.set(b, 13);
     OP.get(b, 12); OP.i32(b, 16); OP.add(b); OP.set(b, 12);
     OP.br(b, 0);
     OP.end(b); OP.end(b);
 
-    // Streamlined Span-Sync commit loop: zero aOff/predA/moved/MAX_LINES updates per line!
-    OP.get(b, 0); OP.get(b, 10); OP.sub(b); OP.set(b, 19); // delta = p - aOff
-    OP.get(b, 10); OP.get(b, 12); OP.add(b); OP.set(b, 13); // aLimBytes
+    // Single fused commit loop with f===1 fast path & f<0x13 skip-write on repeated lines!
     OP.get(b, 4); OP.i32(b, MAX_LINES); OP.get(b, 3); OP.sub(b); OP.add(b); OP.tee(b, 11);
     OP.get(b, 5); OP.gt_u(b); OP.if_(b); OP.get(b, 5); OP.set(b, 11); OP.end(b);
-    OP.i32(b, OLD_OFF); OP.get(b, 11); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.set(b, 10); // aOffEndPtr
+    OP.i32(b, OLD_OFF); OP.get(b, 11); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.set(b, 10);
     OP.i32(b, ARR_A); OP.get(b, 4); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.set(b, 15);
-    OP.get(b, 3); OP.set(b, 17); // jStart
+    OP.get(b, 3); OP.set(b, 17);
     OP.block(b); OP.loop(b);
     OP.get(b, 9); OP.get(b, 10); OP.ge_u(b); OP.br_if(b, 1);
     OP.get(b, 9); OP.ld32(b, 4); OP.tee(b, 18);
@@ -1162,11 +1167,20 @@ function buildWasmBytes() {
     OP.get(b, 7); OP.i32(b, 4); OP.add(b); OP.tee(b, 7); OP.get(b, 18); OP.get(b, 19); OP.add(b); OP.st32(b);
     OP.get(b, 15); OP.ld16u(b); OP.set(b, 14);
     OP.get(b, 8); OP.get(b, 14); OP.st16(b);
-    OP.i32(b, ID_POS_B); OP.get(b, 14); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.get(b, 3); OP.st16(b);
     OP.i32(b, ID_FLAGS); OP.get(b, 14); OP.add(b); OP.tee(b, 11);
-    OP.get(b, 11); OP.ld8u(b); OP.tee(b, 16);
-    OP.get(b, 16); OP.i32(b, 0x10); OP.and(b); OP.i32(b, 1); OP.shl(b); OP.or(b); OP.i32(b, 0x10); OP.or(b);
+    OP.ld8u(b); OP.tee(b, 16);
+    OP.i32(b, 0x01); OP.eq(b);
+    OP.if_(b);
+    OP.i32(b, ID_POS_B); OP.get(b, 14); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.get(b, 3); OP.st16(b);
+    OP.get(b, 11); OP.i32(b, 0x11); OP.st8(b);
+    OP.else_(b);
+    OP.get(b, 16); OP.i32(b, 0x13); OP.lt_u(b);
+    OP.if_(b);
+    OP.get(b, 11);
+    OP.get(b, 16); OP.get(b, 16); OP.i32(b, 0x10); OP.and(b); OP.i32(b, 1); OP.shl(b); OP.or(b); OP.i32(b, 0x10); OP.or(b);
     OP.st8(b);
+    OP.end(b);
+    OP.end(b);
     OP.get(b, 9); OP.i32(b, 4); OP.add(b); OP.set(b, 9);
     OP.get(b, 15); OP.i32(b, 2); OP.add(b); OP.set(b, 15);
     OP.get(b, 8); OP.i32(b, 2); OP.add(b); OP.set(b, 8);
@@ -1183,20 +1197,38 @@ function buildWasmBytes() {
     OP.end(b);
     OP.end(b);
 
-    // FAST PATH 2: Single-line 16B SIMD scan
+    // FAST PATH 2: Adaptive Single-Line 16B SIMD scan (lean 5-op on LF, CRLF-immune on CRLF!)
     OP.get(b, 0); OP.set(b, 13);
     OP.i32(b, 0); OP.set(b, 19);
+    OP.get(b, 21);
+    OP.if_(b);
     OP.block(b); OP.loop(b);
-    OP.get(b, 13); OP.i32(b, 16); OP.add(b); OP.get(b, 1); OP.gt_u(b); OP.br_if(b, 1);
-    OP.get(b, 13); OP.v128_load(b); OP.tee(b, 22);
-    OP.get(b, 20); OP.i8x16_eq(b);
-    OP.get(b, 22); OP.get(b, 21); OP.i8x16_eq(b); OP.v128_or(b);
+    OP.get(b, 13); OP.i32(b, 17); OP.add(b); OP.get(b, 1); OP.gt_u(b); OP.br_if(b, 1);
+    OP.get(b, 13); OP.v128_load(b, 0); OP.tee(b, 25);
+    OP.get(b, 23); OP.i8x16_eq(b);
+    OP.get(b, 25); OP.get(b, 22); OP.i8x16_eq(b);
+    OP.get(b, 13); OP.v128_load(b, 1); OP.get(b, 24); OP.i8x16_eq(b);
+    OP.v128_andnot(b); OP.v128_or(b);
     OP.i8x16_bitmask(b); OP.tee(b, 11);
     OP.eqz(b);
     OP.if_(b); OP.get(b, 13); OP.i32(b, 16); OP.add(b); OP.set(b, 13); OP.br(b, 1); OP.end(b);
     OP.get(b, 13); OP.get(b, 11); OP.ctz(b); OP.add(b); OP.set(b, 13);
     OP.br(b, 1);
     OP.end(b); OP.end(b);
+    OP.else_(b);
+    OP.block(b); OP.loop(b);
+    OP.get(b, 13); OP.i32(b, 16); OP.add(b); OP.get(b, 1); OP.gt_u(b); OP.br_if(b, 1);
+    OP.get(b, 13); OP.v128_load(b, 0); OP.tee(b, 25);
+    OP.get(b, 23); OP.i8x16_eq(b);
+    OP.get(b, 25); OP.get(b, 22); OP.i8x16_eq(b);
+    OP.v128_or(b);
+    OP.i8x16_bitmask(b); OP.tee(b, 11);
+    OP.eqz(b);
+    OP.if_(b); OP.get(b, 13); OP.i32(b, 16); OP.add(b); OP.set(b, 13); OP.br(b, 1); OP.end(b);
+    OP.get(b, 13); OP.get(b, 11); OP.ctz(b); OP.add(b); OP.set(b, 13);
+    OP.br(b, 1);
+    OP.end(b); OP.end(b);
+    OP.end(b);
 
     OP.block(b); OP.loop(b);
     OP.get(b, 13); OP.get(b, 1); OP.ge_u(b);
@@ -1224,27 +1256,37 @@ function buildWasmBytes() {
     OP.get(b, 18); OP.get(b, 0); OP.sub(b); OP.set(b, 12);
     OP.get(b, 7); OP.i32(b, 4); OP.add(b); OP.tee(b, 7); OP.get(b, 18); OP.st32(b);
 
+    // Try matching old[predA] OR old[predA+1] before slow hash lookup!
     OP.i32(b, 0); OP.set(b, 17);
-    OP.get(b, 4); OP.get(b, 2); OP.lt_u(b);
-    OP.if_(b);
-    OP.i32(b, OLD_OFF); OP.get(b, 4); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.tee(b, 9);
-    OP.ld32(b, 0); OP.set(b, 10);
-    OP.get(b, 9); OP.ld32(b, 4); OP.get(b, 10); OP.sub(b); OP.get(b, 12); OP.eq(b);
-    OP.if_(b);
-    emitInlineEq(b, 10, 0, 12);
-    OP.if_(b);
-    OP.i32(b, ARR_A); OP.get(b, 4); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.ld16u(b); OP.set(b, 14);
-    OP.get(b, 8); OP.get(b, 14); OP.st16(b);
-    OP.i32(b, ID_POS_B); OP.get(b, 14); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.get(b, 3); OP.st16(b);
-    OP.i32(b, ID_FLAGS); OP.get(b, 14); OP.add(b); OP.tee(b, 15);
-    OP.get(b, 15); OP.ld8u(b); OP.tee(b, 16);
-    OP.get(b, 16); OP.i32(b, 0x10); OP.and(b); OP.i32(b, 1); OP.shl(b); OP.or(b); OP.i32(b, 0x10); OP.or(b);
-    OP.st8(b);
-    OP.get(b, 4); OP.i32(b, 1); OP.add(b); OP.set(b, 4);
-    OP.i32(b, 1); OP.set(b, 17);
-    OP.end(b);
-    OP.end(b);
-    OP.end(b);
+    const emitTryMatchPred = (offset) => {
+      OP.get(b, 17); OP.eqz(b);
+      OP.get(b, 4); OP.i32(b, offset); OP.add(b); OP.tee(b, 11); OP.get(b, 2); OP.lt_u(b); OP.and(b);
+      OP.if_(b);
+      OP.i32(b, OLD_OFF); OP.get(b, 11); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.tee(b, 9);
+      OP.ld32(b, 0); OP.set(b, 10);
+      OP.get(b, 9); OP.ld32(b, 4); OP.get(b, 10); OP.sub(b); OP.get(b, 12); OP.eq(b);
+      OP.if_(b);
+      emitInlineEq(b, 10, 0, 12);
+      OP.if_(b);
+      OP.i32(b, ARR_A); OP.get(b, 11); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.ld16u(b); OP.set(b, 14);
+      OP.get(b, 8); OP.get(b, 14); OP.st16(b);
+      OP.i32(b, ID_FLAGS); OP.get(b, 14); OP.add(b); OP.tee(b, 15);
+      OP.ld8u(b); OP.tee(b, 16);
+      OP.i32(b, 0x30); OP.and(b); OP.i32(b, 0x30); OP.ne(b);
+      OP.if_(b);
+      OP.i32(b, ID_POS_B); OP.get(b, 14); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.get(b, 3); OP.st16(b);
+      OP.get(b, 15);
+      OP.get(b, 16); OP.get(b, 16); OP.i32(b, 0x10); OP.and(b); OP.i32(b, 1); OP.shl(b); OP.or(b); OP.i32(b, 0x10); OP.or(b);
+      OP.st8(b);
+      OP.end(b);
+      OP.get(b, 11); OP.i32(b, 1); OP.add(b); OP.set(b, 4);
+      OP.i32(b, 1); OP.set(b, 17);
+      OP.end(b);
+      OP.end(b);
+      OP.end(b);
+    };
+    emitTryMatchPred(0);
+    emitTryMatchPred(1);
 
     OP.get(b, 17); OP.eqz(b);
     OP.if_(b);
@@ -1266,45 +1308,47 @@ function buildWasmBytes() {
     OP.br(b, 0);
     OP.end(b); OP.end(b);
     OP.i32(b, -1);
-    funcs.push(encodeFunc([...new Array(17).fill(I32), V128, V128, V128], b));
+    funcs.push(encodeFunc([...new Array(19).fill(I32), ...new Array(5).fill(V128)], b));
   }
 
   // 13: runLisKadane(pre=0, endA=1, endB=2) -> numRuns (-1 fallback)
-  // L1-RESIDENT ID_FLAGS + O(1) Finger-Hinted LIS (cached prevTailNode) + Same-Diag Identical-Gap Mega-Run Collapse (3.3x fewer runs!) + Exact Kadane-Phi!
-  // Locals:
-  //   3=i/r, 4=uCnt, 5=L, 6=maxY/pA, 7=lo/pB, 8=hi/sA, 9=mid/sB, 10=cur/rx, 11=runX, 12=runY/uCnt,
-  //   13=px/loA/runUCnt, 14=py/hiA, 15=ax/loB, 16=ay/hiB, 17=wA/tFirst, 18=wB/tLast, 19=tmp/canMerge/startOff, 20=posB/k/endOff/seen,
-  //   21=R/writeSlot, 22=k, 23=prevLo, 24=prevPosB, 25=arrAPtr, 26=prevTailNode/runEndX/rx, 27=runEndY/span, 28=d/off
+  // Packed UIJ_BASE (u32), LXY_BASE (u32), RUNS_BASE (4xu16=8B), KAD_P_BASE (2xi16=4B), in-place u64 reverse!
+  // Locals: i32 3..28 (26 locals), i64 29 (tmp64 for reverse)
   {
     const b = [];
-    OP.i32(b, 0); OP.set(b, 4);
-    OP.i32(b, 0); OP.set(b, 5);
-    OP.i32(b, -1); OP.set(b, 6);
-    OP.i32(b, -1); OP.set(b, 23);
-    OP.i32(b, 0x7fffffff); OP.set(b, 24);
-    OP.i32(b, 0xffff); OP.set(b, 26); // prevTailNode = LY_BASE[L - 1]
-    OP.get(b, 0); OP.set(b, 3);
-    OP.i32(b, ARR_A); OP.get(b, 0); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.set(b, 25);
+    OP.i32(b, 0); OP.set(b, 4);      // uCnt
+    OP.i32(b, 0); OP.set(b, 5);      // lisLen
+    OP.i32(b, -1); OP.set(b, 6);     // maxB
+    OP.i32(b, -1); OP.set(b, 23);    // lastPos
+    OP.i32(b, 0x7fffffff); OP.set(b, 24); // lastB
+    OP.i32(b, 0xffff); OP.set(b, 26); // lastTail
+    OP.get(b, 0); OP.set(b, 3);       // i
+    OP.i32(b, ARR_A); OP.get(b, 0); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.set(b, 25); // arrAPtr
+    OP.i32(b, UIJ_BASE); OP.set(b, 27); // uijPtr (sequential!)
+    OP.i32(b, PREV_BASE); OP.set(b, 28); // prevPtr (sequential!)
+
     OP.block(b); OP.loop(b);
     OP.get(b, 3); OP.get(b, 1); OP.ge_u(b); OP.br_if(b, 1);
     OP.get(b, 25); OP.ld16u(b); OP.tee(b, 19);
     OP.i32(b, ID_FLAGS); OP.add(b); OP.ld8u(b); OP.i32(b, 0x11); OP.eq(b);
     OP.if_(b);
-    OP.i32(b, ID_POS_B); OP.get(b, 19); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.ld16u(b); OP.set(b, 20);
-    OP.i32(b, UI_BASE); OP.get(b, 4); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.get(b, 3); OP.st16(b);
-    OP.i32(b, UJ_BASE); OP.get(b, 4); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.get(b, 20); OP.st16(b);
+    OP.i32(b, ID_POS_B); OP.get(b, 19); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.ld16u(b); OP.set(b, 20); // posB
+    // Single 32-bit write for packed UIJ = (i << 16) | posB!
+    OP.get(b, 27); OP.get(b, 3); OP.i32(b, 16); OP.shl(b); OP.get(b, 20); OP.or(b); OP.st32(b);
+    OP.get(b, 27); OP.i32(b, 4); OP.add(b); OP.set(b, 27);
+
     OP.get(b, 20); OP.get(b, 6); OP.gt_s(b);
     OP.if_(b);
     OP.get(b, 5); OP.set(b, 7);
     OP.get(b, 5); OP.i32(b, 1); OP.add(b); OP.set(b, 5);
     OP.get(b, 20); OP.set(b, 6);
-    OP.i32(b, PREV_BASE); OP.get(b, 4); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.get(b, 26); OP.st16(b);
+    OP.get(b, 28); OP.get(b, 26); OP.st16(b);
     OP.get(b, 4); OP.set(b, 26);
     OP.else_(b);
     OP.get(b, 20); OP.get(b, 24); OP.gt_s(b);
     OP.get(b, 23); OP.i32(b, 1); OP.add(b); OP.tee(b, 7); OP.get(b, 5); OP.lt_u(b); OP.and(b);
     OP.if_(b);
-    OP.i32(b, LX_BASE); OP.get(b, 7); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.ld16u(b);
+    OP.i32(b, LXY_BASE); OP.get(b, 7); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.ld16u(b, 0);
     OP.get(b, 20); OP.ge_u(b);
     OP.if_(b);
     OP.get(b, 7); OP.i32(b, 1); OP.add(b); OP.get(b, 5); OP.eq(b);
@@ -1314,7 +1358,7 @@ function buildWasmBytes() {
     OP.block(b); OP.loop(b);
     OP.get(b, 7); OP.get(b, 8); OP.ge_u(b); OP.br_if(b, 1);
     OP.get(b, 7); OP.get(b, 8); OP.add(b); OP.i32(b, 1); OP.shr_u(b); OP.set(b, 9);
-    OP.i32(b, LX_BASE); OP.get(b, 9); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.ld16u(b);
+    OP.i32(b, LXY_BASE); OP.get(b, 9); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.ld16u(b, 0);
     OP.get(b, 20); OP.lt_u(b);
     OP.if_(b); OP.get(b, 9); OP.i32(b, 1); OP.add(b); OP.set(b, 7);
     OP.else_(b); OP.get(b, 9); OP.set(b, 8); OP.end(b);
@@ -1328,7 +1372,7 @@ function buildWasmBytes() {
     OP.block(b); OP.loop(b);
     OP.get(b, 7); OP.get(b, 8); OP.ge_u(b); OP.br_if(b, 1);
     OP.get(b, 7); OP.get(b, 8); OP.add(b); OP.i32(b, 1); OP.shr_u(b); OP.set(b, 9);
-    OP.i32(b, LX_BASE); OP.get(b, 9); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.ld16u(b);
+    OP.i32(b, LXY_BASE); OP.get(b, 9); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.ld16u(b, 0);
     OP.get(b, 20); OP.lt_u(b);
     OP.if_(b); OP.get(b, 9); OP.i32(b, 1); OP.add(b); OP.set(b, 7);
     OP.else_(b); OP.get(b, 9); OP.set(b, 8); OP.end(b);
@@ -1337,16 +1381,19 @@ function buildWasmBytes() {
     OP.get(b, 7); OP.i32(b, 1); OP.add(b); OP.get(b, 5); OP.eq(b);
     OP.if_(b); OP.get(b, 20); OP.set(b, 6); OP.get(b, 4); OP.set(b, 26); OP.end(b);
     OP.end(b);
-    OP.i32(b, PREV_BASE); OP.get(b, 4); OP.i32(b, 1); OP.shl(b); OP.add(b);
+    OP.get(b, 28);
     OP.get(b, 7);
-    OP.if_(b, I32); OP.i32(b, LY_BASE); OP.get(b, 7); OP.i32(b, 1); OP.sub(b); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.ld16u(b);
+    OP.if_(b, I32); OP.i32(b, LXY_BASE); OP.get(b, 7); OP.i32(b, 1); OP.sub(b); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.ld16u(b, 2);
     OP.else_(b); OP.i32(b, 0xffff); OP.end(b);
     OP.st16(b);
     OP.end(b);
+
+    OP.get(b, 28); OP.i32(b, 2); OP.add(b); OP.set(b, 28);
     OP.get(b, 7); OP.set(b, 23);
     OP.get(b, 20); OP.set(b, 24);
-    OP.i32(b, LX_BASE); OP.get(b, 7); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.get(b, 20); OP.st16(b);
-    OP.i32(b, LY_BASE); OP.get(b, 7); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.get(b, 4); OP.st16(b);
+    // Single 32-bit write for packed LXY = (uCnt << 16) | posB!
+    OP.i32(b, LXY_BASE); OP.get(b, 7); OP.i32(b, 2); OP.shl(b); OP.add(b);
+    OP.get(b, 4); OP.i32(b, 16); OP.shl(b); OP.get(b, 20); OP.or(b); OP.st32(b);
     OP.get(b, 4); OP.i32(b, 1); OP.add(b); OP.set(b, 4);
     OP.end(b);
     OP.get(b, 25); OP.i32(b, 2); OP.add(b); OP.set(b, 25);
@@ -1357,36 +1404,41 @@ function buildWasmBytes() {
     OP.get(b, 5); OP.eqz(b);
     OP.if_(b); OP.i32(b, 0); OP.ret(b); OP.end(b);
 
-    // 2. FUSED Backtrack + Same-Diagonal Identical-Gap Mega-Run Collapse! (3.3x fewer runs!)
-    OP.get(b, 26); OP.set(b, 10); // cur node = LY_BASE[L - 1]
-    OP.i32(b, UI_BASE); OP.get(b, 10); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.ld16u(b); OP.tee(b, 11); OP.set(b, 26); // runX = runEndX
-    OP.i32(b, UJ_BASE); OP.get(b, 10); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.ld16u(b); OP.tee(b, 12); OP.set(b, 27); // runY = runEndY
+    // 2. FUSED Backtrack + Same-Diagonal Identical-Gap Mega-Run Collapse -> writes FORWARDS into RUNS_BASE (8B structs), then u64-reverses!
+    OP.get(b, 26); OP.set(b, 10); // curIdx
+    OP.i32(b, UIJ_BASE); OP.get(b, 10); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.ld32(b); OP.tee(b, 19);
+    OP.i32(b, 16); OP.shr_u(b); OP.tee(b, 11); OP.set(b, 26); // curX = endX
+    OP.get(b, 19); OP.i32(b, 0xffff); OP.and(b); OP.tee(b, 12); OP.set(b, 27); // curY = endY
     OP.i32(b, PREV_BASE); OP.get(b, 10); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.ld16u(b); OP.set(b, 10);
-    OP.i32(b, 1); OP.set(b, 13); // runUCnt = 1
-    OP.get(b, 5); OP.set(b, 21); // writeSlot = L
-    OP.get(b, 5); OP.i32(b, 1); OP.sub(b); OP.set(b, 3); // remaining = L - 1
+    OP.i32(b, 1); OP.set(b, 13);   // curLen
+    OP.i32(b, 0); OP.set(b, 21);   // runCnt = 0
+    OP.i32(b, RUNS_BASE); OP.set(b, 25); // runPtr
+    OP.get(b, 5); OP.i32(b, 1); OP.sub(b); OP.set(b, 3);
+
     OP.block(b); OP.loop(b);
     OP.get(b, 3); OP.eqz(b); OP.br_if(b, 1);
-    OP.i32(b, UI_BASE); OP.get(b, 10); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.ld16u(b); OP.set(b, 15); // x
-    OP.i32(b, UJ_BASE); OP.get(b, 10); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.ld16u(b); OP.set(b, 16); // y
+    OP.i32(b, UIJ_BASE); OP.get(b, 10); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.ld32(b); OP.tee(b, 19);
+    OP.i32(b, 16); OP.shr_u(b); OP.set(b, 15); // px
+    OP.get(b, 19); OP.i32(b, 0xffff); OP.and(b); OP.set(b, 16); // py
     OP.i32(b, PREV_BASE); OP.get(b, 10); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.ld16u(b); OP.set(b, 10);
 
-    // Check same diagonal (runX - x == runY - y) AND all intervening lines identical!
-    OP.i32(b, 0); OP.set(b, 19); // canMerge = 0
-    OP.get(b, 11); OP.get(b, 15); OP.sub(b); OP.tee(b, 28); // d = runX - x
+    OP.i32(b, 0); OP.set(b, 19);
+    OP.get(b, 11); OP.get(b, 15); OP.sub(b); OP.tee(b, 28);
     OP.get(b, 12); OP.get(b, 16); OP.sub(b); OP.eq(b);
     OP.if_(b);
-    OP.i32(b, 1); OP.set(b, 19); // canMerge = 1
+    OP.i32(b, 1); OP.set(b, 19);
     OP.get(b, 28); OP.i32(b, 1); OP.gt_u(b);
     OP.if_(b);
-    OP.i32(b, 1); OP.set(b, 20); // k = 1
+    // Pointer-incremented gap check!
+    OP.i32(b, ARR_A); OP.get(b, 15); OP.i32(b, 1); OP.add(b); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.set(b, 20); // pA
+    OP.i32(b, ARR_B); OP.get(b, 16); OP.i32(b, 1); OP.add(b); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.set(b, 22); // pB
+    OP.i32(b, ARR_A); OP.get(b, 11); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.set(b, 23); // pAEnd
     OP.block(b); OP.loop(b);
-    OP.get(b, 20); OP.get(b, 28); OP.ge_u(b); OP.br_if(b, 1);
-    OP.i32(b, ARR_A); OP.get(b, 15); OP.get(b, 20); OP.add(b); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.ld16u(b);
-    OP.i32(b, ARR_B); OP.get(b, 16); OP.get(b, 20); OP.add(b); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.ld16u(b);
-    OP.ne(b);
+    OP.get(b, 20); OP.get(b, 23); OP.ge_u(b); OP.br_if(b, 1);
+    OP.get(b, 20); OP.ld16u(b); OP.get(b, 22); OP.ld16u(b); OP.ne(b);
     OP.if_(b); OP.i32(b, 0); OP.set(b, 19); OP.br(b, 2); OP.end(b);
-    OP.get(b, 20); OP.i32(b, 1); OP.add(b); OP.set(b, 20);
+    OP.get(b, 20); OP.i32(b, 2); OP.add(b); OP.set(b, 20);
+    OP.get(b, 22); OP.i32(b, 2); OP.add(b); OP.set(b, 22);
     OP.br(b, 0);
     OP.end(b); OP.end(b);
     OP.end(b);
@@ -1398,12 +1450,13 @@ function buildWasmBytes() {
     OP.get(b, 16); OP.set(b, 12);
     OP.get(b, 13); OP.i32(b, 1); OP.add(b); OP.set(b, 13);
     OP.else_(b);
-    OP.get(b, 21); OP.i32(b, 1); OP.sub(b); OP.tee(b, 21);
-    OP.i32(b, 1); OP.shl(b); OP.set(b, 19);
-    OP.i32(b, LX_BASE); OP.get(b, 19); OP.add(b); OP.get(b, 11); OP.st16(b);
-    OP.i32(b, LY_BASE); OP.get(b, 19); OP.add(b); OP.get(b, 12); OP.st16(b);
-    OP.i32(b, RLEN_BASE); OP.get(b, 19); OP.add(b); OP.get(b, 13); OP.st16(b);
-    OP.i32(b, RSPAN_BASE); OP.get(b, 19); OP.add(b); OP.get(b, 26); OP.get(b, 11); OP.sub(b); OP.i32(b, 1); OP.add(b); OP.st16(b);
+    OP.get(b, 21); OP.i32(b, MAX_RUNS); OP.ge_u(b);
+    OP.if_(b); OP.i32(b, -1); OP.ret(b); OP.end(b);
+    // Write 8-byte run struct [lx, ly, rlen, rspan] in 2 st32s!
+    OP.get(b, 25); OP.get(b, 12); OP.i32(b, 16); OP.shl(b); OP.get(b, 11); OP.or(b); OP.st32(b, 0);
+    OP.get(b, 25); OP.get(b, 26); OP.get(b, 11); OP.sub(b); OP.i32(b, 1); OP.add(b); OP.i32(b, 16); OP.shl(b); OP.get(b, 13); OP.or(b); OP.st32(b, 4);
+    OP.get(b, 25); OP.i32(b, 8); OP.add(b); OP.set(b, 25);
+    OP.get(b, 21); OP.i32(b, 1); OP.add(b); OP.set(b, 21);
     OP.get(b, 15); OP.tee(b, 11); OP.set(b, 26);
     OP.get(b, 16); OP.tee(b, 12); OP.set(b, 27);
     OP.i32(b, 1); OP.set(b, 13);
@@ -1411,39 +1464,41 @@ function buildWasmBytes() {
     OP.get(b, 3); OP.i32(b, 1); OP.sub(b); OP.set(b, 3);
     OP.br(b, 0);
     OP.end(b); OP.end(b);
-    // Flush first mega-run at writeSlot - 1!
-    OP.get(b, 21); OP.i32(b, 1); OP.sub(b); OP.tee(b, 21);
-    OP.i32(b, 1); OP.shl(b); OP.set(b, 19);
-    OP.i32(b, LX_BASE); OP.get(b, 19); OP.add(b); OP.get(b, 11); OP.st16(b);
-    OP.i32(b, LY_BASE); OP.get(b, 19); OP.add(b); OP.get(b, 12); OP.st16(b);
-    OP.i32(b, RLEN_BASE); OP.get(b, 19); OP.add(b); OP.get(b, 13); OP.st16(b);
-    OP.i32(b, RSPAN_BASE); OP.get(b, 19); OP.add(b); OP.get(b, 26); OP.get(b, 11); OP.sub(b); OP.i32(b, 1); OP.add(b); OP.st16(b);
 
-    // Compact R = L - writeSlot mega-runs to index 0..R-1 via 4 fast mcopy calls!
-    OP.get(b, 5); OP.get(b, 21); OP.sub(b); OP.set(b, 22); // R
-    OP.get(b, 21);
-    OP.if_(b);
-    OP.get(b, 22); OP.i32(b, 1); OP.shl(b); OP.set(b, 20);
-    OP.i32(b, LX_BASE); OP.i32(b, LX_BASE); OP.get(b, 19); OP.add(b); OP.get(b, 20); OP.mcopy(b);
-    OP.i32(b, LY_BASE); OP.i32(b, LY_BASE); OP.get(b, 19); OP.add(b); OP.get(b, 20); OP.mcopy(b);
-    OP.i32(b, RLEN_BASE); OP.i32(b, RLEN_BASE); OP.get(b, 19); OP.add(b); OP.get(b, 20); OP.mcopy(b);
-    OP.i32(b, RSPAN_BASE); OP.i32(b, RSPAN_BASE); OP.get(b, 19); OP.add(b); OP.get(b, 20); OP.mcopy(b);
-    OP.end(b);
-    OP.get(b, 22); OP.set(b, 21); // R in local 21!
+    // Emit final run
+    OP.get(b, 21); OP.i32(b, MAX_RUNS); OP.ge_u(b);
+    OP.if_(b); OP.i32(b, -1); OP.ret(b); OP.end(b);
+    OP.get(b, 25); OP.get(b, 12); OP.i32(b, 16); OP.shl(b); OP.get(b, 11); OP.or(b); OP.st32(b, 0);
+    OP.get(b, 25); OP.get(b, 26); OP.get(b, 11); OP.sub(b); OP.i32(b, 1); OP.add(b); OP.i32(b, 16); OP.shl(b); OP.get(b, 13); OP.or(b); OP.st32(b, 4);
+    OP.get(b, 21); OP.i32(b, 1); OP.add(b); OP.set(b, 21);
 
-    // 3. Forward Kadane over the R+1 inter-mega-run gaps reading L1-RESIDENT ID_FLAGS!
-    OP.i32(b, 0); OP.set(b, 6);
-    OP.i32(b, 0); OP.set(b, 7);
-    OP.get(b, 0); OP.set(b, 13);
-    OP.get(b, 0); OP.set(b, 14);
-    OP.i32(b, 0); OP.set(b, 3);
+    // Reverse RUNS_BASE[0..numRuns-1] in-place using 64-bit swaps!
+    OP.i32(b, RUNS_BASE); OP.set(b, 20); // lo
+    // 25 currently points right at the last written run!
+    OP.block(b); OP.loop(b);
+    OP.get(b, 20); OP.get(b, 25); OP.ge_u(b); OP.br_if(b, 1);
+    OP.get(b, 20); OP.ld64(b); OP.set(b, 29);
+    OP.get(b, 20); OP.get(b, 25); OP.ld64(b); OP.st64(b);
+    OP.get(b, 25); OP.get(b, 29); OP.st64(b);
+    OP.get(b, 20); OP.i32(b, 8); OP.add(b); OP.set(b, 20);
+    OP.get(b, 25); OP.i32(b, 8); OP.sub(b); OP.set(b, 25);
+    OP.br(b, 0);
+    OP.end(b); OP.end(b);
+
+    // 3. Forward Kadane over R+1 inter-mega-run gaps (packed KAD_P_BASE: 2 x i16, RUNS_BASE: 4 x u16!)
+    OP.i32(b, 0); OP.set(b, 6);  // pA
+    OP.i32(b, 0); OP.set(b, 7);  // pB
+    OP.get(b, 0); OP.set(b, 13); // gA0
+    OP.get(b, 0); OP.set(b, 14); // gB0
+    OP.i32(b, 0); OP.set(b, 3);  // r
+    OP.i32(b, RUNS_BASE); OP.set(b, 25); // runPtr
     OP.block(b); OP.loop(b);
     OP.get(b, 3); OP.get(b, 21); OP.gt_u(b); OP.br_if(b, 1);
     OP.get(b, 3); OP.get(b, 21); OP.eq(b);
     OP.if_(b); OP.get(b, 1); OP.set(b, 15); OP.get(b, 2); OP.set(b, 16);
     OP.else_(b);
-    OP.i32(b, LX_BASE); OP.get(b, 3); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.ld16u(b); OP.set(b, 15);
-    OP.i32(b, LY_BASE); OP.get(b, 3); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.ld16u(b); OP.set(b, 16);
+    OP.get(b, 25); OP.ld16u(b, 0); OP.set(b, 15);
+    OP.get(b, 25); OP.ld16u(b, 2); OP.set(b, 16);
     OP.end(b);
 
     OP.get(b, 13); OP.get(b, 15); OP.eq(b);
@@ -1459,46 +1514,51 @@ function buildWasmBytes() {
     OP.i32(b, 0); OP.set(b, 19);
     OP.get(b, 8);
     OP.if_(b);
+    // Pointer-incremented prefix & suffix skip!
+    OP.i32(b, ARR_A); OP.get(b, 13); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.set(b, 22);
+    OP.i32(b, ARR_B); OP.get(b, 14); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.set(b, 23);
     OP.block(b); OP.loop(b);
     OP.get(b, 20); OP.get(b, 8); OP.ge_u(b); OP.br_if(b, 1);
-    OP.i32(b, ARR_A); OP.get(b, 13); OP.get(b, 20); OP.add(b); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.ld16u(b);
-    OP.i32(b, ARR_B); OP.get(b, 14); OP.get(b, 20); OP.add(b); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.ld16u(b);
-    OP.ne(b); OP.br_if(b, 1);
+    OP.get(b, 22); OP.ld16u(b); OP.get(b, 23); OP.ld16u(b); OP.ne(b); OP.br_if(b, 1);
+    OP.get(b, 22); OP.i32(b, 2); OP.add(b); OP.set(b, 22);
+    OP.get(b, 23); OP.i32(b, 2); OP.add(b); OP.set(b, 23);
     OP.get(b, 20); OP.i32(b, 1); OP.add(b); OP.set(b, 20);
     OP.br(b, 0);
     OP.end(b); OP.end(b);
     OP.get(b, 8); OP.get(b, 20); OP.sub(b); OP.set(b, 8);
+    OP.i32(b, ARR_A); OP.get(b, 15); OP.i32(b, 1); OP.sub(b); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.set(b, 22);
+    OP.i32(b, ARR_B); OP.get(b, 16); OP.i32(b, 1); OP.sub(b); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.set(b, 23);
     OP.block(b); OP.loop(b);
     OP.get(b, 19); OP.get(b, 8); OP.ge_u(b); OP.br_if(b, 1);
-    OP.i32(b, ARR_A); OP.get(b, 15); OP.i32(b, 1); OP.sub(b); OP.get(b, 19); OP.sub(b); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.ld16u(b);
-    OP.i32(b, ARR_B); OP.get(b, 16); OP.i32(b, 1); OP.sub(b); OP.get(b, 19); OP.sub(b); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.ld16u(b);
-    OP.ne(b); OP.br_if(b, 1);
+    OP.get(b, 22); OP.ld16u(b); OP.get(b, 23); OP.ld16u(b); OP.ne(b); OP.br_if(b, 1);
+    OP.get(b, 22); OP.i32(b, 2); OP.sub(b); OP.set(b, 22);
+    OP.get(b, 23); OP.i32(b, 2); OP.sub(b); OP.set(b, 23);
     OP.get(b, 19); OP.i32(b, 1); OP.add(b); OP.set(b, 19);
     OP.br(b, 0);
     OP.end(b); OP.end(b);
     OP.end(b);
 
     OP.i32(b, 0); OP.set(b, 17);
-    OP.get(b, 13); OP.get(b, 20); OP.add(b); OP.set(b, 22);
-    OP.get(b, 15); OP.get(b, 19); OP.sub(b); OP.set(b, 9);
+    OP.i32(b, ARR_A); OP.get(b, 13); OP.get(b, 20); OP.add(b); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.set(b, 22);
+    OP.i32(b, ARR_A); OP.get(b, 15); OP.get(b, 19); OP.sub(b); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.set(b, 9);
     OP.block(b); OP.loop(b);
     OP.get(b, 22); OP.get(b, 9); OP.ge_u(b); OP.br_if(b, 1);
-    OP.i32(b, ID_FLAGS); OP.i32(b, ARR_A); OP.get(b, 22); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.ld16u(b); OP.add(b); OP.ld8u(b);
+    OP.i32(b, ID_FLAGS); OP.get(b, 22); OP.ld16u(b); OP.add(b); OP.ld8u(b);
     OP.i32(b, 16); OP.ge_u(b);
     OP.if_(b); OP.get(b, 17); OP.i32(b, 1); OP.add(b); OP.set(b, 17); OP.end(b);
-    OP.get(b, 22); OP.i32(b, 1); OP.add(b); OP.set(b, 22);
+    OP.get(b, 22); OP.i32(b, 2); OP.add(b); OP.set(b, 22);
     OP.br(b, 0);
     OP.end(b); OP.end(b);
 
     OP.i32(b, 0); OP.set(b, 18);
-    OP.get(b, 14); OP.get(b, 20); OP.add(b); OP.set(b, 22);
-    OP.get(b, 16); OP.get(b, 19); OP.sub(b); OP.set(b, 9);
+    OP.i32(b, ARR_B); OP.get(b, 14); OP.get(b, 20); OP.add(b); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.set(b, 22);
+    OP.i32(b, ARR_B); OP.get(b, 16); OP.get(b, 19); OP.sub(b); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.set(b, 9);
     OP.block(b); OP.loop(b);
     OP.get(b, 22); OP.get(b, 9); OP.ge_u(b); OP.br_if(b, 1);
-    OP.i32(b, ID_FLAGS); OP.i32(b, ARR_B); OP.get(b, 22); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.ld16u(b); OP.add(b); OP.ld8u(b);
+    OP.i32(b, ID_FLAGS); OP.get(b, 22); OP.ld16u(b); OP.add(b); OP.ld8u(b);
     OP.i32(b, 1); OP.and(b);
     OP.if_(b); OP.get(b, 18); OP.i32(b, 1); OP.add(b); OP.set(b, 18); OP.end(b);
-    OP.get(b, 22); OP.i32(b, 1); OP.add(b); OP.set(b, 22);
+    OP.get(b, 22); OP.i32(b, 2); OP.add(b); OP.set(b, 22);
     OP.br(b, 0);
     OP.end(b); OP.end(b);
 
@@ -1516,13 +1576,16 @@ function buildWasmBytes() {
     OP.get(b, 3); OP.get(b, 21); OP.lt_u(b);
     OP.if_(b);
     OP.get(b, 6); OP.i32(b, 0); OP.gt_s(b); OP.if_(b, I32); OP.get(b, 6); OP.else_(b); OP.i32(b, 0); OP.end(b);
-    OP.get(b, 17); OP.add(b); OP.set(b, 6);
-    OP.i32(b, UI_BASE); OP.get(b, 3); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.get(b, 6); OP.st32(b);
+    OP.get(b, 17); OP.add(b); OP.tee(b, 6);
+    OP.i32(b, 32760); OP.gt_s(b); OP.if_(b); OP.i32(b, -1); OP.ret(b); OP.end(b);
     OP.get(b, 7); OP.i32(b, 0); OP.gt_s(b); OP.if_(b, I32); OP.get(b, 7); OP.else_(b); OP.i32(b, 0); OP.end(b);
-    OP.get(b, 18); OP.add(b); OP.set(b, 7);
-    OP.i32(b, UJ_BASE); OP.get(b, 3); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.get(b, 7); OP.st32(b);
+    OP.get(b, 18); OP.add(b); OP.tee(b, 7);
+    OP.i32(b, 32760); OP.gt_s(b); OP.if_(b); OP.i32(b, -1); OP.ret(b); OP.end(b);
+    OP.i32(b, KAD_P_BASE); OP.get(b, 3); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.tee(b, 19);
+    OP.get(b, 6); OP.st16(b, 0);
+    OP.get(b, 19); OP.get(b, 7); OP.st16(b, 2);
 
-    OP.i32(b, RLEN_BASE); OP.get(b, 3); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.ld16u(b); OP.tee(b, 12);
+    OP.get(b, 25); OP.ld16u(b, 4); OP.tee(b, 12);
     OP.i32(b, 1); OP.gt_u(b);
     OP.if_(b);
     OP.get(b, 6); OP.i32(b, 0); OP.gt_s(b); OP.if_(b, I32); OP.get(b, 6); OP.else_(b); OP.i32(b, 0); OP.end(b);
@@ -1533,9 +1596,10 @@ function buildWasmBytes() {
     OP.i32(b, -1); OP.lt_s(b); OP.if_(b); OP.i32(b, -1); OP.set(b, 7); OP.end(b);
     OP.end(b);
 
-    OP.i32(b, RSPAN_BASE); OP.get(b, 3); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.ld16u(b); OP.set(b, 27);
+    OP.get(b, 25); OP.ld16u(b, 6); OP.set(b, 27);
     OP.get(b, 15); OP.get(b, 27); OP.add(b); OP.set(b, 13);
     OP.get(b, 16); OP.get(b, 27); OP.add(b); OP.set(b, 14);
+    OP.get(b, 25); OP.i32(b, 8); OP.add(b); OP.set(b, 25);
     OP.end(b);
 
     OP.get(b, 3); OP.i32(b, 1); OP.add(b); OP.set(b, 3);
@@ -1546,12 +1610,14 @@ function buildWasmBytes() {
     OP.get(b, 17); OP.set(b, 8);
     OP.get(b, 18); OP.set(b, 9);
     OP.get(b, 21); OP.i32(b, 1); OP.sub(b); OP.set(b, 3);
+    OP.i32(b, RUNS_BASE); OP.get(b, 3); OP.i32(b, 3); OP.shl(b); OP.add(b); OP.set(b, 25);
     OP.block(b); OP.loop(b);
     OP.get(b, 3); OP.i32(b, 0); OP.lt_s(b); OP.br_if(b, 1);
 
-    OP.i32(b, RLEN_BASE); OP.get(b, 3); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.ld16u(b); OP.set(b, 12);
-    OP.i32(b, UI_BASE); OP.get(b, 3); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.ld32(b); OP.set(b, 6);
-    OP.i32(b, UJ_BASE); OP.get(b, 3); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.ld32(b); OP.set(b, 7);
+    OP.get(b, 25); OP.ld16u(b, 4); OP.set(b, 12); // rlen
+    OP.i32(b, KAD_P_BASE); OP.get(b, 3); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.tee(b, 19);
+    OP.ld16s(b, 0); OP.set(b, 6);
+    OP.get(b, 19); OP.ld16s(b, 2); OP.set(b, 7);
 
     OP.get(b, 6); OP.i32(b, 0); OP.lt_s(b); OP.if_(b, I32); OP.i32(b, 0); OP.else_(b); OP.get(b, 6); OP.i32(b, 1); OP.add(b); OP.end(b); OP.set(b, 13);
     OP.get(b, 8); OP.i32(b, 0); OP.lt_s(b); OP.if_(b, I32); OP.get(b, 12); OP.i32(b, 1); OP.sub(b); OP.else_(b); OP.get(b, 12); OP.i32(b, 2); OP.sub(b); OP.get(b, 8); OP.sub(b); OP.end(b); OP.set(b, 14);
@@ -1570,19 +1636,18 @@ function buildWasmBytes() {
 
     OP.get(b, 18); OP.i32(b, 0); OP.lt_s(b);
     OP.if_(b);
-    OP.i32(b, RSPAN_BASE); OP.get(b, 3); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.i32(b, 0); OP.st16(b);
+    OP.get(b, 25); OP.i32(b, 0); OP.st16(b, 6);
     OP.else_(b);
-    // Fast path: 95%+ of mega-runs have tFirst==0 && tLast==uCnt-1 -> ZERO writes needed!
     OP.get(b, 17); OP.i32(b, 0); OP.gt_s(b);
     OP.get(b, 18); OP.get(b, 12); OP.i32(b, 1); OP.sub(b); OP.lt_s(b); OP.or(b);
     OP.if_(b);
-    OP.i32(b, LX_BASE); OP.get(b, 3); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.ld16u(b); OP.set(b, 26); // rx
-    OP.i32(b, RSPAN_BASE); OP.get(b, 3); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.ld16u(b); OP.set(b, 27); // span
+    OP.get(b, 25); OP.ld16u(b, 0); OP.set(b, 26); // lx
+    OP.get(b, 25); OP.ld16u(b, 6); OP.set(b, 27); // rspan
     OP.get(b, 17); OP.eqz(b);
     OP.if_(b); OP.i32(b, 0); OP.set(b, 19);
     OP.else_(b);
-    OP.i32(b, 0); OP.set(b, 28); // off = 0
-    OP.i32(b, 0); OP.set(b, 20); // seen = 0
+    OP.i32(b, 0); OP.set(b, 28);
+    OP.i32(b, 0); OP.set(b, 20);
     OP.block(b); OP.loop(b);
     OP.i32(b, ID_FLAGS); OP.i32(b, ARR_A); OP.get(b, 26); OP.get(b, 28); OP.add(b); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.ld16u(b); OP.add(b); OP.ld8u(b);
     OP.i32(b, 0x11); OP.eq(b);
@@ -1593,15 +1658,15 @@ function buildWasmBytes() {
     OP.get(b, 28); OP.i32(b, 1); OP.add(b); OP.set(b, 28);
     OP.br(b, 0);
     OP.end(b); OP.end(b);
-    OP.get(b, 28); OP.set(b, 19); // startOff
+    OP.get(b, 28); OP.set(b, 19);
     OP.end(b);
 
     OP.get(b, 18); OP.get(b, 12); OP.i32(b, 1); OP.sub(b); OP.eq(b);
     OP.if_(b); OP.get(b, 27); OP.i32(b, 1); OP.sub(b); OP.set(b, 20);
     OP.else_(b);
-    OP.get(b, 12); OP.i32(b, 1); OP.sub(b); OP.get(b, 18); OP.sub(b); OP.set(b, 17); // skip = uCnt - 1 - tLast
-    OP.get(b, 27); OP.i32(b, 1); OP.sub(b); OP.set(b, 28); // off = span - 1
-    OP.i32(b, 0); OP.set(b, 20); // seen = 0
+    OP.get(b, 12); OP.i32(b, 1); OP.sub(b); OP.get(b, 18); OP.sub(b); OP.set(b, 17);
+    OP.get(b, 27); OP.i32(b, 1); OP.sub(b); OP.set(b, 28);
+    OP.i32(b, 0); OP.set(b, 20);
     OP.block(b); OP.loop(b);
     OP.i32(b, ID_FLAGS); OP.i32(b, ARR_A); OP.get(b, 26); OP.get(b, 28); OP.add(b); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.ld16u(b); OP.add(b); OP.ld8u(b);
     OP.i32(b, 0x11); OP.eq(b);
@@ -1612,14 +1677,12 @@ function buildWasmBytes() {
     OP.get(b, 28); OP.i32(b, 1); OP.sub(b); OP.set(b, 28);
     OP.br(b, 0);
     OP.end(b); OP.end(b);
-    OP.get(b, 28); OP.set(b, 20); // endOff
+    OP.get(b, 28); OP.set(b, 20);
     OP.end(b);
 
-    OP.i32(b, LX_BASE); OP.get(b, 3); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.get(b, 26); OP.get(b, 19); OP.add(b); OP.st16(b);
-    OP.i32(b, LY_BASE); OP.get(b, 3); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.tee(b, 26);
-    OP.get(b, 26); OP.ld16u(b); OP.get(b, 19); OP.add(b); OP.st16(b);
-    OP.i32(b, RSPAN_BASE); OP.get(b, 3); OP.i32(b, 1); OP.shl(b); OP.add(b);
-    OP.get(b, 20); OP.get(b, 19); OP.sub(b); OP.i32(b, 1); OP.add(b); OP.st16(b);
+    OP.get(b, 25); OP.get(b, 26); OP.get(b, 19); OP.add(b); OP.st16(b, 0);
+    OP.get(b, 25); OP.get(b, 25); OP.ld16u(b, 2); OP.get(b, 19); OP.add(b); OP.st16(b, 2);
+    OP.get(b, 25); OP.get(b, 20); OP.get(b, 19); OP.sub(b); OP.i32(b, 1); OP.add(b); OP.st16(b, 6);
     OP.end(b);
     OP.end(b);
 
@@ -1641,29 +1704,35 @@ function buildWasmBytes() {
     OP.get(b, 19); OP.ld16s(b, 2); OP.add(b); OP.set(b, 9);
     OP.end(b);
 
+    OP.get(b, 25); OP.i32(b, 8); OP.sub(b); OP.set(b, 25);
     OP.get(b, 3); OP.i32(b, 1); OP.sub(b); OP.set(b, 3);
     OP.br(b, 0);
     OP.end(b); OP.end(b);
 
     OP.get(b, 21);
-    funcs.push(encodeFunc(new Array(26).fill(I32), b));
+    funcs.push(encodeFunc([...new Array(26).fill(I32), I64], b));
   }
 
-  // 14: solveGaps(pre=0, endA=1, endB=2, numRuns=3) -> err
+  // 14: solveGaps(pre=0, endA=1, endB=2, numRuns=3) -> err (reads packed 8B RUNS_BASE!)
   {
     const b = [];
     OP.get(b, 0); OP.set(b, 5);
     OP.get(b, 0); OP.set(b, 6);
     OP.i32(b, 0); OP.set(b, 4);
+    OP.i32(b, RUNS_BASE); OP.set(b, 11); // runPtr
     OP.block(b); OP.loop(b);
     OP.get(b, 4); OP.get(b, 3); OP.gt_u(b); OP.br_if(b, 1);
     OP.get(b, 4); OP.get(b, 3); OP.lt_u(b);
     OP.if_(b);
-    OP.i32(b, RSPAN_BASE); OP.get(b, 4); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.ld16u(b); OP.tee(b, 9);
+    OP.get(b, 11); OP.ld16u(b, 6); OP.tee(b, 9); // rspan
     OP.eqz(b);
-    OP.if_(b); OP.get(b, 4); OP.i32(b, 1); OP.add(b); OP.set(b, 4); OP.br(b, 2); OP.end(b);
-    OP.i32(b, LX_BASE); OP.get(b, 4); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.ld16u(b); OP.set(b, 7);
-    OP.i32(b, LY_BASE); OP.get(b, 4); OP.i32(b, 1); OP.shl(b); OP.add(b); OP.ld16u(b); OP.set(b, 8);
+    OP.if_(b);
+    OP.get(b, 11); OP.i32(b, 8); OP.add(b); OP.set(b, 11);
+    OP.get(b, 4); OP.i32(b, 1); OP.add(b); OP.set(b, 4);
+    OP.br(b, 2);
+    OP.end(b);
+    OP.get(b, 11); OP.ld16u(b, 0); OP.set(b, 7);
+    OP.get(b, 11); OP.ld16u(b, 2); OP.set(b, 8);
     OP.else_(b);
     OP.get(b, 1); OP.set(b, 7);
     OP.get(b, 2); OP.set(b, 8);
@@ -1700,18 +1769,18 @@ function buildWasmBytes() {
     OP.i32(b, REG_CUR_P); OP.i32(b, REG_CUR_P); OP.ld32(b); OP.get(b, 9); OP.add(b); OP.st32(b);
     OP.get(b, 7); OP.get(b, 9); OP.add(b); OP.set(b, 5);
     OP.get(b, 8); OP.get(b, 9); OP.add(b); OP.set(b, 6);
+    OP.get(b, 11); OP.i32(b, 8); OP.add(b); OP.set(b, 11);
     OP.end(b);
 
     OP.get(b, 4); OP.i32(b, 1); OP.add(b); OP.set(b, 4);
     OP.br(b, 0);
     OP.end(b); OP.end(b);
     OP.i32(b, REG_ERR); OP.ld32(b);
-    funcs.push(encodeFunc(new Array(7).fill(I32), b));
+    funcs.push(encodeFunc(new Array(8).fill(I32), b));
   }
 
   // 15: emitRange(opByte=0, offTable=1, startIdx=2, endIdx=3, lastLine=4) -> void
-  // Single shared SIMD128 overlapping <=64B fast copy (1-4 movdqu instructions, ZERO mcopy C-stub calls on 95%+ of lines!)
-  // Locals: 5=outPos, 6=offPtr, 7=curOff, 8=nextOff, 9=len
+  // Hoisted bare-last-line check OUTSIDE hot loop + <=64B SIMD128 copy!
   {
     const b = [];
     OP.get(b, 2); OP.get(b, 3); OP.ge_u(b);
@@ -1719,7 +1788,16 @@ function buildWasmBytes() {
     OP.i32(b, REG_OUT_POS); OP.ld32(b); OP.set(b, 5);
     OP.get(b, 1); OP.get(b, 2); OP.i32(b, 2); OP.shl(b); OP.add(b); OP.tee(b, 6);
     OP.ld32(b, 0); OP.set(b, 7);
+    OP.i32(b, 0); OP.set(b, 10);
 
+    OP.get(b, 3); OP.get(b, 4); OP.eq(b);
+    OP.if_(b);
+    OP.i32(b, 1); OP.set(b, 10);
+    OP.get(b, 3); OP.i32(b, 1); OP.sub(b); OP.set(b, 3);
+    OP.end(b);
+
+    OP.get(b, 2); OP.get(b, 3); OP.lt_u(b);
+    OP.if_(b);
     OP.block(b); OP.loop(b);
     OP.get(b, 6); OP.ld32(b, 4); OP.tee(b, 8); OP.get(b, 7); OP.sub(b); OP.set(b, 9);
     OP.get(b, 5); OP.get(b, 9); OP.add(b); OP.i32(b, OUT_BASE + OUT_CAP - 80); OP.gt_u(b);
@@ -1730,15 +1808,7 @@ function buildWasmBytes() {
     OP.else_(b);
     OP.get(b, 5); OP.get(b, 0); OP.st8(b);
     OP.get(b, 5); OP.i32(b, 1); OP.add(b); OP.set(b, 5);
-    OP.get(b, 9); OP.i32(b, 16); OP.le_u(b);
-    OP.if_(b);
-    OP.get(b, 5); OP.get(b, 7); OP.v128_load(b, 0); OP.v128_store(b, 0);
-    OP.else_(b);
-    OP.get(b, 9); OP.i32(b, 32); OP.le_u(b);
-    OP.if_(b);
-    OP.get(b, 5); OP.get(b, 7); OP.v128_load(b, 0); OP.v128_store(b, 0);
-    OP.get(b, 5); OP.get(b, 7); OP.v128_load(b, 16); OP.v128_store(b, 16);
-    OP.else_(b);
+    // Uncond64 SIMD128 copy: 1 single branch (>64B rare <5%), 0 length-bucket mispredicts!
     OP.get(b, 9); OP.i32(b, 64); OP.le_u(b);
     OP.if_(b);
     OP.get(b, 5); OP.get(b, 7); OP.v128_load(b, 0); OP.v128_store(b, 0);
@@ -1748,35 +1818,27 @@ function buildWasmBytes() {
     OP.else_(b);
     OP.get(b, 5); OP.get(b, 7); OP.get(b, 9); OP.mcopy(b);
     OP.end(b);
-    OP.end(b);
-    OP.end(b);
     OP.get(b, 5); OP.get(b, 9); OP.add(b); OP.set(b, 5);
-
-    OP.get(b, 2); OP.i32(b, 1); OP.add(b); OP.get(b, 4); OP.eq(b);
-    OP.if_(b);
-    OP.get(b, 9); OP.i32(b, 2); OP.lt_u(b);
-    OP.if_(b);
-    OP.get(b, 5); OP.i32(b, OFF_BARE); OP.ld32(b, 0, 0); OP.st32(b, 0, 0);
-    OP.get(b, 5); OP.i32(b, OFF_BARE); OP.ld8u(b, 4); OP.st8(b, 4);
-    OP.get(b, 5); OP.i32(b, 5); OP.add(b); OP.set(b, 5);
-    OP.else_(b);
-    OP.get(b, 7); OP.get(b, 9); OP.add(b); OP.i32(b, 2); OP.sub(b); OP.ld16u(b); OP.i32(b, 0x6e5c); OP.ne(b);
-    OP.if_(b);
-    OP.get(b, 5); OP.i32(b, OFF_BARE); OP.ld32(b, 0, 0); OP.st32(b, 0, 0);
-    OP.get(b, 5); OP.i32(b, OFF_BARE); OP.ld8u(b, 4); OP.st8(b, 4);
-    OP.get(b, 5); OP.i32(b, 5); OP.add(b); OP.set(b, 5);
     OP.end(b);
-    OP.end(b);
-    OP.end(b);
-    OP.end(b);
-
     OP.get(b, 2); OP.i32(b, 1); OP.add(b); OP.tee(b, 2); OP.get(b, 3); OP.ge_u(b); OP.br_if(b, 1);
     OP.get(b, 8); OP.set(b, 7);
     OP.get(b, 6); OP.i32(b, 4); OP.add(b); OP.set(b, 6);
     OP.br(b, 0);
     OP.end(b); OP.end(b);
+    OP.get(b, 10);
+    OP.if_(b);
+    OP.get(b, 8); OP.set(b, 7);
+    OP.get(b, 6); OP.i32(b, 4); OP.add(b); OP.set(b, 6);
+    OP.end(b);
+    OP.end(b);
+
     OP.i32(b, REG_OUT_POS); OP.get(b, 5); OP.st32(b);
-    funcs.push(encodeFunc([I32, I32, I32, I32, I32], b));
+    OP.get(b, 10);
+    OP.if_(b);
+    OP.get(b, 6); OP.ld32(b, 4); OP.get(b, 7); OP.sub(b); OP.set(b, 9);
+    OP.get(b, 0); OP.get(b, 7); OP.get(b, 9); OP.call(b, F_WLINE);
+    OP.end(b);
+    funcs.push(encodeFunc([I32, I32, I32, I32, I32, I32], b));
   }
 
   // 16: emitPatch(oldN=0, newM=1, isFirst=2) -> void
@@ -1795,9 +1857,9 @@ function buildWasmBytes() {
     OP.i32(b, 1); OP.set(b, 7);
     OP.block(b); OP.loop(b);
     OP.get(b, 7); OP.get(b, 3); OP.ge_u(b); OP.br_if(b, 1);
-    OP.i32(b, CHG_BASE); OP.get(b, 7); OP.i32(b, 4); OP.shl(b); OP.add(b); OP.ld32(b, 0);
-    OP.i32(b, CHG_BASE); OP.get(b, 7); OP.i32(b, 1); OP.sub(b); OP.i32(b, 4); OP.shl(b); OP.add(b); OP.tee(b, 17);
-    OP.ld32(b, 0); OP.get(b, 17); OP.ld32(b, 8); OP.add(b); OP.sub(b);
+    OP.i32(b, CHG_BASE); OP.get(b, 7); OP.i32(b, 3); OP.shl(b); OP.add(b); OP.ld16u(b, 0);
+    OP.i32(b, CHG_BASE); OP.get(b, 7); OP.i32(b, 1); OP.sub(b); OP.i32(b, 3); OP.shl(b); OP.add(b); OP.tee(b, 17);
+    OP.ld16u(b, 0); OP.get(b, 17); OP.ld16u(b, 4); OP.add(b); OP.sub(b);
     OP.i32(b, 6); OP.gt_s(b);
     OP.if_(b); OP.get(b, 4); OP.i32(b, 1); OP.add(b); OP.set(b, 4); OP.end(b);
     OP.get(b, 7); OP.i32(b, 1); OP.add(b); OP.set(b, 7);
@@ -1823,29 +1885,29 @@ function buildWasmBytes() {
     OP.get(b, 5); OP.set(b, 6);
     OP.block(b); OP.loop(b);
     OP.get(b, 6); OP.i32(b, 1); OP.add(b); OP.get(b, 3); OP.ge_u(b); OP.br_if(b, 1);
-    OP.i32(b, CHG_BASE); OP.get(b, 6); OP.i32(b, 1); OP.add(b); OP.i32(b, 4); OP.shl(b); OP.add(b); OP.ld32(b, 0);
-    OP.i32(b, CHG_BASE); OP.get(b, 6); OP.i32(b, 4); OP.shl(b); OP.add(b); OP.tee(b, 17);
-    OP.ld32(b, 0); OP.get(b, 17); OP.ld32(b, 8); OP.add(b); OP.sub(b);
+    OP.i32(b, CHG_BASE); OP.get(b, 6); OP.i32(b, 1); OP.add(b); OP.i32(b, 3); OP.shl(b); OP.add(b); OP.ld16u(b, 0);
+    OP.i32(b, CHG_BASE); OP.get(b, 6); OP.i32(b, 3); OP.shl(b); OP.add(b); OP.tee(b, 17);
+    OP.ld16u(b, 0); OP.get(b, 17); OP.ld16u(b, 4); OP.add(b); OP.sub(b);
     OP.i32(b, 6); OP.gt_s(b); OP.br_if(b, 1);
     OP.get(b, 6); OP.i32(b, 1); OP.add(b); OP.set(b, 6);
     OP.br(b, 0);
     OP.end(b); OP.end(b);
 
     OP.i32(b, 128); OP.call(b, F_FLUSH_IF);
-    OP.i32(b, CHG_BASE); OP.get(b, 5); OP.i32(b, 4); OP.shl(b); OP.add(b); OP.tee(b, 17);
-    OP.ld32(b, 0); OP.tee(b, 13);
+    OP.i32(b, CHG_BASE); OP.get(b, 5); OP.i32(b, 3); OP.shl(b); OP.add(b); OP.tee(b, 17);
+    OP.ld16u(b, 0); OP.tee(b, 13);
     OP.i32(b, 3); OP.gt_s(b);
     OP.if_(b, I32); OP.get(b, 13); OP.i32(b, 3); OP.sub(b);
     OP.else_(b); OP.i32(b, 0); OP.end(b);
     OP.set(b, 8);
-    OP.get(b, 17); OP.ld32(b, 4); OP.get(b, 13); OP.get(b, 8); OP.sub(b); OP.sub(b); OP.set(b, 10);
+    OP.get(b, 17); OP.ld16u(b, 2); OP.get(b, 13); OP.get(b, 8); OP.sub(b); OP.sub(b); OP.set(b, 10);
 
-    OP.i32(b, CHG_BASE); OP.get(b, 6); OP.i32(b, 4); OP.shl(b); OP.add(b); OP.tee(b, 17);
-    OP.ld32(b, 0); OP.get(b, 17); OP.ld32(b, 8); OP.add(b); OP.set(b, 14);
+    OP.i32(b, CHG_BASE); OP.get(b, 6); OP.i32(b, 3); OP.shl(b); OP.add(b); OP.tee(b, 17);
+    OP.ld16u(b, 0); OP.get(b, 17); OP.ld16u(b, 4); OP.add(b); OP.set(b, 14);
     OP.get(b, 0); OP.get(b, 14); OP.sub(b); OP.tee(b, 15);
     OP.i32(b, 3); OP.gt_s(b); OP.if_(b); OP.i32(b, 3); OP.set(b, 15); OP.end(b);
     OP.get(b, 14); OP.get(b, 15); OP.add(b); OP.set(b, 9);
-    OP.get(b, 17); OP.ld32(b, 4); OP.get(b, 17); OP.ld32(b, 12); OP.add(b); OP.get(b, 15); OP.add(b); OP.set(b, 11);
+    OP.get(b, 17); OP.ld16u(b, 2); OP.get(b, 17); OP.ld16u(b, 6); OP.add(b); OP.get(b, 15); OP.add(b); OP.set(b, 11);
 
     OP.i32(b, OFF_AT); OP.i32(b, 2); OP.call(b, F_WCOPY);
     OP.get(b, 8); OP.i32(b, 1); OP.add(b); OP.call(b, F_WU32);
@@ -1864,11 +1926,11 @@ function buildWasmBytes() {
     OP.get(b, 5); OP.set(b, 7);
     OP.block(b); OP.loop(b);
     OP.get(b, 7); OP.get(b, 6); OP.gt_u(b); OP.br_if(b, 1);
-    OP.i32(b, CHG_BASE); OP.get(b, 7); OP.i32(b, 4); OP.shl(b); OP.add(b); OP.set(b, 17);
-    OP.get(b, 17); OP.ld32(b, 0); OP.set(b, 13);
-    OP.get(b, 17); OP.ld32(b, 4); OP.set(b, 14);
-    OP.get(b, 17); OP.ld32(b, 8); OP.set(b, 15);
-    OP.get(b, 17); OP.ld32(b, 12); OP.set(b, 16);
+    OP.i32(b, CHG_BASE); OP.get(b, 7); OP.i32(b, 3); OP.shl(b); OP.add(b); OP.set(b, 17);
+    OP.get(b, 17); OP.ld16u(b, 0); OP.set(b, 13);
+    OP.get(b, 17); OP.ld16u(b, 2); OP.set(b, 14);
+    OP.get(b, 17); OP.ld16u(b, 4); OP.set(b, 15);
+    OP.get(b, 17); OP.ld16u(b, 6); OP.set(b, 16);
 
     OP.i32(b, 0x3d); OP.i32(b, OLD_OFF); OP.get(b, 12); OP.get(b, 13); OP.get(b, 0); OP.call(b, F_EMIT_RANGE);
     OP.i32(b, 0x2d); OP.i32(b, OLD_OFF); OP.get(b, 13); OP.get(b, 13); OP.get(b, 15); OP.add(b); OP.get(b, 0); OP.call(b, F_EMIT_RANGE);
@@ -1891,7 +1953,7 @@ function buildWasmBytes() {
     funcs.push(encodeFunc(new Array(15).fill(I32), b));
   }
 
-  // 16: processCase(inPos=0, inEnd=1, isFirst=2) -> i32
+  // 17: processCase(inPos=0, inEnd=1, isFirst=2) -> i32
   {
     const b = [];
     OP.get(b, 0); OP.get(b, 1); OP.call(b, F_SKIPWS); OP.set(b, 3);
@@ -2125,10 +2187,9 @@ const bytes = buildWasmBytes();
 const b64 = bytes.toString('base64');
 
 const runnerSrc = `'use strict';
-// Generated by build-wasm.mjs — Pure-CJS 19B-TS 4.25MiB Zero-ID_OFF Branchless-SoA Mega-Run-Collapsed SIMD128-Emit Liftoff WASM v6.4.
 process.getBuiltinModule('v8').setFlagsFromString('--liftoff-only --no-incremental-marking');
 const fs = process.getBuiltinModule('fs');
-const IN_BASE = ${IN_BASE}, IN_CAP = ${IN_CAP}, OUT_BASE = ${OUT_BASE}, INIT_PAGES = ${INIT_PAGES};
+const IN_BASE = ${IN_BASE}, OUT_BASE = ${OUT_BASE}, INIT_PAGES = ${INIT_PAGES};
 const REG_NEXT_IN = ${REG_NEXT_IN >> 2}, REG_OUT_LEN = ${REG_OUT_LEN >> 2};
 const WASM = Buffer.from('${b64}', 'base64');
 
@@ -2136,24 +2197,25 @@ const inPath = (process.env.MAKEFUN_INPUT_DIR || '/input') + '/cases.json';
 const outPath = (process.env.MAKEFUN_OUTPUT_DIR || '/output') + '/answers.json';
 
 const mem = new WebAssembly.Memory({ initial: INIT_PAGES });
-const u8 = new Uint8Array(mem.buffer);
-const i32 = new Int32Array(mem.buffer);
+let u8 = new Uint8Array(mem.buffer);
+let i32 = new Int32Array(mem.buffer);
+let inCap = ${INIT_IN_CAP};
 const inFd = fs.openSync(inPath, 'r');
 const outFd = fs.openSync(outPath, 'w');
 const flush = (p, l) => { if (l > 0) fs.writeSync(outFd, u8, p, l); };
 const proc = new WebAssembly.Instance(new WebAssembly.Module(WASM), { e: { f: flush, m: mem } }).exports.p;
 
 let inPos = IN_BASE, inEnd = IN_BASE, eof = false, isFirst = 1, fb = false;
-const n0 = fs.readSync(inFd, u8, IN_BASE, IN_CAP, null);
+const n0 = fs.readSync(inFd, u8, IN_BASE, inCap, null);
 if (n0 > 0) inEnd = IN_BASE + n0; else eof = true;
 
 for (;;) {
-  if (!eof && inPos > IN_BASE && (inEnd - inPos) < 0x250000) {
+  if (!eof && inPos > IN_BASE && (inEnd - inPos) < 0x270000) {
     const rem = inEnd - inPos;
     if (rem > 0) u8.copyWithin(IN_BASE, inPos, inEnd);
     inPos = IN_BASE;
     inEnd = IN_BASE + rem;
-    const got = fs.readSync(inFd, u8, inEnd, IN_CAP - rem, null);
+    const got = fs.readSync(inFd, u8, inEnd, inCap - rem, null);
     if (got > 0) inEnd += got; else eof = true;
   }
   const st = proc(inPos, inEnd, isFirst);
@@ -2174,11 +2236,17 @@ for (;;) {
   } else if (st === 1) {
     if (eof) { fb = true; break; }
     const rem = inEnd - inPos;
-    if (rem >= IN_CAP) { fb = true; break; }
     if (rem > 0 && inPos !== IN_BASE) u8.copyWithin(IN_BASE, inPos, inEnd);
     inPos = IN_BASE;
     inEnd = IN_BASE + rem;
-    const got = fs.readSync(inFd, u8, inEnd, IN_CAP - rem, null);
+    if (rem >= inCap) {
+      if (inCap >= 0x1000000) { fb = true; break; }
+      mem.grow(16);
+      u8 = new Uint8Array(mem.buffer);
+      i32 = new Int32Array(mem.buffer);
+      inCap += 16 * 65536;
+    }
+    const got = fs.readSync(inFd, u8, inEnd, inCap - rem, null);
     if (got > 0) inEnd += got; else eof = true;
   } else {
     fb = true;
@@ -2200,4 +2268,4 @@ if (fb) {
 `;
 
 writeFileSync(resolve(__dirname, 'r.cjs'), runnerSrc);
-console.log('Built v6.4 r.cjs: wasmBytes=' + bytes.length + ', r.cjs bytes=' + runnerSrc.length);
+console.log('Built v8.0 r.cjs: wasmBytes=' + bytes.length + ', r.cjs bytes=' + runnerSrc.length + ', INIT_PAGES=' + INIT_PAGES + ', INIT_IN_CAP=' + INIT_IN_CAP);
