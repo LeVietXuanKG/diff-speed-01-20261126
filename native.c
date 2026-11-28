@@ -1070,7 +1070,6 @@ static int64_t scan_old_avx2(uint32_t pos) {
     }
   }
 
-tail_a_avx2:
   while (p < end) {
     uint8_t ch = *p;
     if (ch == '"') {
