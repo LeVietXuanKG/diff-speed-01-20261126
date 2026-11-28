@@ -8,7 +8,7 @@
 #include <immintrin.h>
 
 #ifndef OUT_CAP
-#define OUT_CAP 65536
+#define OUT_CAP 261632
 #endif
 
 __attribute__((visibility("hidden")))
@@ -44,6 +44,7 @@ static inline int eq_prefix(const char *a, const char *b, size_t n) {
 #define O_TRUNC         512
 #define PROT_READ       1
 #define MAP_PRIVATE     2
+#define MAP_POPULATE    0x8000
 #define MADV_SEQUENTIAL 2
 
 static inline long sc1(long n, long a1) {
@@ -98,8 +99,11 @@ static inline long sys_fstat_size(long fd, uint64_t *size_out) {
   return 0;
 }
 static inline const uint8_t *sys_mmap_ro(long fd, size_t len) {
-  long r = sc6(SYS_mmap, 0, (long)len, PROT_READ, MAP_PRIVATE, fd, 0);
-  if (r < 0 && r >= -4095) return NULL;
+  long r = sc6(SYS_mmap, 0, (long)len, PROT_READ, MAP_PRIVATE | MAP_POPULATE, fd, 0);
+  if (r < 0 && r >= -4095) {
+    r = sc6(SYS_mmap, 0, (long)len, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (r < 0 && r >= -4095) return NULL;
+  }
   return (const uint8_t *)r;
 }
 
@@ -147,10 +151,10 @@ static int has_avx2_fast(void) {
 #define HT_BITS         16
 #define HT_SIZE         (1u << HT_BITS)
 #define HT_MASK         (HT_SIZE - 1u)
-#define MAX_RUNS        10000
+#define MAX_RUNS        4096
 #define MAX_CHANGES     14000
 #define MYERS_MAX_D     2048
-#define MYERS_MAX_NODES 32768
+#define MYERS_MAX_NODES 16384
 #define MYERS_SENTINEL  (-0x40000000)
 
 typedef struct {
@@ -184,15 +188,17 @@ static union {
   // Phase 1: 256 KiB L2-hot u32 HT (faulted during scanA, then REUSED by LIS, Kadane, Myers, and Output!)
   uint32_t ht[HT_SIZE] __attribute__((aligned(32)));
 
-  // Phase 2: LIS (compact packed lxy + uij + prev; runs_rev placed at 380 KiB — strictly above solve.runs!)
+  // Phase 2: LIS (compact packed lxy + uij + prev; runs_rev overlays dead lxy -> ZERO extra cold BSS pages!)
   struct {
     uint32_t uij[MAX_UNIQ];       // 152 KiB (0..152K)
     uint16_t prev[MAX_UNIQ];      //  76 KiB (152..228K)
-    uint32_t lxy[MAX_UNIQ];       // 152 KiB (228..380K): (uCnt << 16) | posB
-    RunRec   runs_rev[MAX_RUNS];  //  80 KiB (380..460K)
+    union {
+      uint32_t lxy[MAX_UNIQ];     // 152 KiB (228..380K): dead once LIS loop finishes!
+      RunRec   runs_rev[MAX_RUNS];//  32 KiB (228..260K): overlays lxy, ZERO extra cold pages!
+    };
   } lis;
 
-  // Phase 3: Kadane + Myers (runs placed at start — overlaps ONLY uij[0..20000], copied after backtrack finishes!)
+  // Phase 3: Kadane + Myers (224 KiB total <= 256 KiB arena.ht -> ZERO extra cold BSS pages!)
   struct {
     RunRec    runs[MAX_RUNS];     // 80 KiB (0..80K)
     Pair16    rgap[MAX_RUNS + 4]; // 40 KiB (80K..120K)
@@ -598,8 +604,9 @@ static void emit_range_avx2(uint8_t op, const uint32_t *offs, uint32_t s, uint32
   uint32_t pos = g_out_pos;
   uint8_t *ob = arena.out_buf;
 
+  uint32_t o0 = offs[s];
   for (uint32_t i = s; i < e; i++) {
-    uint32_t o0 = offs[i], o1 = offs[i + 1], len = o1 - o0;
+    uint32_t o1 = offs[i + 1], len = o1 - o0;
     const uint8_t *src = base + o0;
     if (__builtin_expect(pos + len + 80 > OUT_CAP, 0)) {
       g_out_pos = pos; out_flush(); pos = 0;
@@ -623,6 +630,7 @@ static void emit_range_avx2(uint8_t op, const uint32_t *offs, uint32_t s, uint32
       __builtin_memcpy(ob + pos, src, len);
     }
     pos += len;
+    o0 = o1;
   }
   g_out_pos = pos;
 
@@ -652,8 +660,9 @@ static void emit_range_sse2(uint8_t op, const uint32_t *offs, uint32_t s, uint32
   const uint8_t *base = g_in_base, *end = base + g_in_size;
   uint32_t pos = g_out_pos;
   uint8_t *ob = arena.out_buf;
+  uint32_t o0 = offs[s];
   for (uint32_t i = s; i < e; i++) {
-    uint32_t o0 = offs[i], o1 = offs[i + 1], len = o1 - o0;
+    uint32_t o1 = offs[i + 1], len = o1 - o0;
     const uint8_t *src = base + o0;
     if (pos + len + 80 > OUT_CAP) {
       g_out_pos = pos; out_flush(); pos = 0;
@@ -671,6 +680,7 @@ static void emit_range_sse2(uint8_t op, const uint32_t *offs, uint32_t s, uint32
       _mm_storeu_si128((__m128i *)(ob + pos + 48), _mm_loadu_si128((const __m128i *)(src + 48)));
     } else __builtin_memcpy(ob + pos, src, len);
     pos += len;
+    o0 = o1;
   }
   g_out_pos = pos;
   if (hasLast) {
@@ -1558,7 +1568,7 @@ static void resolve_env_paths(char **envp, const char **inOut, const char **outO
     }
   }
   if (inDir) {
-    size_t l = 0; while (inDir[l]) l++;
+    size_t l = 0; while (inDir[l]) { l++; __asm__ volatile("" : "+r"(l)); }
     if (l > 0 && l < 220) {
       for (size_t i = 0; i < l; i++) inBuf[i] = inDir[i];
       const char *suf = "/cases.json";
@@ -1567,7 +1577,7 @@ static void resolve_env_paths(char **envp, const char **inOut, const char **outO
     }
   }
   if (outDir) {
-    size_t l = 0; while (outDir[l]) l++;
+    size_t l = 0; while (outDir[l]) { l++; __asm__ volatile("" : "+r"(l)); }
     if (l > 0 && l < 220) {
       for (size_t i = 0; i < l; i++) outBuf[i] = outDir[i];
       const char *suf = "/answers.json";
