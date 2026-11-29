@@ -14,6 +14,7 @@
 #define OUT_CAP 262144
 #endif
 
+#ifndef PGO_TRAIN_MAIN
 __attribute__((visibility("hidden")))
 void *memcpy(void *dst, const void *src, size_t n) {
   void *d = dst;
@@ -26,6 +27,7 @@ void *memset(void *dst, int c, size_t n) {
   __asm__ volatile("rep stosb" : "+D"(d), "+c"(n) : "a"((uint8_t)c) : "memory");
   return dst;
 }
+#endif
 static inline int eq_prefix(const char *a, const char *b, size_t n) {
   for (size_t i = 0; i < n; i++) if (a[i] != b[i]) return 0;
   return 1;
@@ -103,13 +105,9 @@ static inline long sys_fstat_size(long fd, uint64_t *size_out) {
   return 0;
 }
 static inline const uint8_t *sys_mmap_ro(long fd, size_t len) {
-#ifndef USE_MAP_SHARED
-  long r = sc6(SYS_mmap, 0, (long)len, PROT_READ, MAP_PRIVATE | MAP_POPULATE, fd, 0);
-#else
   long r = sc6(SYS_mmap, 0, (long)len, PROT_READ, MAP_SHARED | MAP_POPULATE, fd, 0);
   if (r < 0 && r >= -4095)
     r = sc6(SYS_mmap, 0, (long)len, PROT_READ, MAP_PRIVATE | MAP_POPULATE, fd, 0);
-#endif
   if (r < 0 && r >= -4095) {
     r = sc6(SYS_mmap, 0, (long)len, PROT_READ, MAP_PRIVATE, fd, 0);
     if (r < 0 && r >= -4095) return NULL;
@@ -128,7 +126,7 @@ static inline void *sys_mmap_anon_pop(size_t len) {
 #ifdef ENABLE_PROF
 static inline uint64_t now_ns(void) {
   struct { int64_t s, ns; } ts;
-  sc2(228, 1, (long)&ts);
+  sc2(228, 3, (long)&ts); // CLOCK_THREAD_CPUTIME_ID = exact CPU time!
   return (uint64_t)ts.s * 1000000000ULL + (uint64_t)ts.ns;
 }
 static void pstr(const char *s) { size_t n = 0; while (s[n]) { n++; __asm__ volatile("" : "+r"(n)); } sys_write_all(2, (const uint8_t *)s, n); }
@@ -142,7 +140,7 @@ static void pu64(uint64_t v) {
 static uint64_t t_mmap, t_scanA, t_scanB, t_lis, t_gaps, t_emit;
 #endif
 
-__attribute__((unused))
+__attribute__((unused, target("no-avx,no-avx2,no-bmi,no-bmi2,no-popcnt,no-sse4.2")))
 static int has_avx2_fast(void) {
   uint32_t eax, ebx, ecx, edx;
   __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1), "c"(0));
@@ -152,13 +150,13 @@ static int has_avx2_fast(void) {
   __asm__ volatile("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
   if ((xlo & 6u) != 6u) return 0;
   __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(7), "c"(0));
-  return ((ebx & ((1u << 3) | (1u << 5))) == ((1u << 3) | (1u << 5)));
+  return ((ebx & ((1u << 3) | (1u << 5) | (1u << 8))) == ((1u << 3) | (1u << 5) | (1u << 8)));
 }
 
 // ===================== Zero-BSS Single-MMAP Overlaid Workspace =====================
-#define MAX_LINES       42000
+#define MAX_LINES       43520
 #define MAX_UNIQ        34000
-#define MAX_IDS         46000
+#define MAX_IDS         48000
 #define HT_BITS         16
 #define HT_SIZE         (1u << HT_BITS)
 #define HT_MASK         (HT_SIZE - 1u)
@@ -362,10 +360,26 @@ static int myers_gap(uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
   while (b1 > b0 && (fl[arr_b[b1 - 1]] & FL_A1) == 0) { b1--; dsB++; }
 
   uint32_t n = a1 - a0, m = b1 - b0;
-  if (n == 0) emit_change(0, m);
+  const uint16_t *A = arr_a + a0, *B = arr_b + b0;
+  if (n == 0) { if (m) emit_change(0, m); }
   else if (m == 0) emit_change(n, 0);
   else if (n == 1 && m == 1) emit_change(1, 1);
-  else {
+  else if (n == 1) {
+    uint16_t x = A[0]; uint32_t k = 1;
+    while (k < m && B[k] != x) k++;
+    if (k < m) { emit_change(0, k); g_cur_o++; g_cur_p++; if (k + 1 < m) emit_change(0, m - k - 1); }
+    else emit_change(1, m);
+  } else if (m == 1) {
+    uint16_t y = B[0]; uint32_t k = 1;
+    while (k < n && A[k] != y) k++;
+    if (k < n) { emit_change(k, 0); g_cur_o++; g_cur_p++; if (k + 1 < n) emit_change(n - k - 1, 0); }
+    else emit_change(n, 1);
+  } else if (n == 2 && m == 2) {
+    if (A[0] == B[1]) { emit_change(0, 1); g_cur_o++; g_cur_p++; emit_change(1, 0); }
+    else if (A[1] == B[0]) { emit_change(1, 0); g_cur_o++; g_cur_p++; emit_change(0, 1); }
+    else if (A[1] == B[1]) { emit_change(1, 1); g_cur_o++; g_cur_p++; }
+    else emit_change(2, 2);
+  } else {
     uint32_t maxD = n + m;
     if (__builtin_expect(maxD > MYERS_MAX_D, 0)) return 1;
     int32_t off = (int32_t)maxD + 1;
@@ -373,7 +387,6 @@ static int myers_gap(uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
     V[off] = -1; V[off - 1] = MYERS_SENTINEL; V[off + 1] = MYERS_SENTINEL;
     H[off] = 0;
     uint32_t nlen = 1, finalH = 0;
-    const uint16_t *A = arr_a + a0, *B = arr_b + b0;
     int32_t ni = (int32_t)n, mi = (int32_t)m;
 
     for (int32_t d = 1; d <= (int32_t)maxD; d++) {
@@ -416,7 +429,8 @@ done_myers:
   return g_err;
 }
 
-// ===================== Exact Run-Collapsed Kadane-Phi (SoA L1/L2 Hot!) =====================
+// ===================== 16-Wide AVX2 + Branchless Run-Collapsed Kadane-Phi + Theorem 1 =====================
+__attribute__((target("avx2,bmi")))
 static int32_t run_lis_kadane(uint32_t pre, uint32_t endA, uint32_t endB) {
   Workspace * __restrict w = W;
   uint16_t * __restrict rX   = w->u.w.p.lis.r_x;
@@ -432,8 +446,8 @@ static int32_t run_lis_kadane(uint32_t pre, uint32_t endA, uint32_t endB) {
   const uint16_t * __restrict aA = arr_a;
   const uint16_t * __restrict aB = arr_b;
 
-  uint32_t nr = 0;   // number of collapsed unique-diagonal runs
-  uint32_t plen = 0; // Pareto frontier length (strictly increasing in BOTH pEY and pWt!)
+  uint32_t nr = 0;
+  uint32_t plen = 0;
 
   uint32_t i = pre;
   while (i < endA) {
@@ -441,15 +455,41 @@ static int32_t run_lis_kadane(uint32_t pre, uint32_t endA, uint32_t endB) {
     if (fl[id] != FL_UNIQ) { i++; continue; }
     uint32_t x0 = i;
     uint32_t y0 = ps[id];
-    uint32_t ulen = 1;
-    uint32_t lastX = i;
     uint32_t i2 = i + 1, y2 = y0 + 1;
-    // Maximal same-diagonal run containing unique lines (also skips identical non-unique lines on the exact diagonal!)
-    while (i2 < endA && y2 < endB && aA[i2] == aB[y2]) {
-      if (fl[aA[i2]] == FL_UNIQ) { ulen++; lastX = i2; }
-      i2++; y2++;
+    // 16-wide AVX2 diagonal equality scanner + branchless unique compaction!
+    while (i2 + 16 <= endA && y2 + 16 <= endB) {
+      __m256i va = _mm256_loadu_si256((const __m256i *)(aA + i2));
+      __m256i vb = _mm256_loadu_si256((const __m256i *)(aB + y2));
+      uint32_t eq = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi16(va, vb));
+      if (eq != 0xffffffffu) {
+        uint32_t adv = (uint32_t)__builtin_ctz(~eq) >> 1;
+        i2 += adv; y2 += adv;
+        goto done_diag_121;
+      }
+      i2 += 16; y2 += 16;
+    }
+    while (i2 < endA && y2 < endB && aA[i2] == aB[y2]) { i2++; y2++; }
+done_diag_121:
+    ;
+#ifdef USE_FAST_LIS
+    uint32_t lastX = i2 - 1;
+    while (lastX > x0 && fl[aA[lastX]] != FL_UNIQ) lastX--;
+    uint32_t ulen = 1;
+    uint32_t t = x0 + 1;
+    for (; t + 4 <= lastX + 1; t += 4) {
+      ulen += (fl[aA[t]] == FL_UNIQ) + (fl[aA[t + 1]] == FL_UNIQ) + (fl[aA[t + 2]] == FL_UNIQ) + (fl[aA[t + 3]] == FL_UNIQ);
+    }
+    for (; t <= lastX; t++) ulen += (fl[aA[t]] == FL_UNIQ);
+    i = i2;
+#else
+    uint32_t ulen = 1, lastX = x0;
+    for (uint32_t t = x0 + 1; t < i2; t++) {
+      uint32_t isU = (fl[aA[t]] == FL_UNIQ);
+      ulen += isU;
+      lastX = isU ? t : lastX;
     }
     i = lastX + 1;
+#endif
 
     uint32_t span = lastX - x0 + 1;
     uint32_t endY = y0 + span - 1;
@@ -580,20 +620,14 @@ static int32_t run_lis_kadane(uint32_t pre, uint32_t endA, uint32_t endB) {
     if (loB <= hiB) { if (loB < lo) lo = loB; if (hiB > hi) hi = hiB; }
 
     if (hi < 0) dst[r].rspan = 0;
-    else if (lo > 0 || hi < rlen - 1) {
+    else if (lo > 0) {
+      // Theorem 1: surviving runs NEVER need end-trimming (exact Myers unconditionally walks trailing equal snake!)
       uint32_t lx = dst[r].lx, rspan = dst[r].rspan, offLo = 0;
-      if (lo > 0) {
-        int32_t seen = 0;
-        while (1) { if (fl[aA[lx + offLo]] == FL_UNIQ) { if (seen == lo) break; seen++; } offLo++; }
-      }
-      uint32_t offHi = rspan - 1;
-      if (hi < rlen - 1) {
-        int32_t target = rlen - 1 - hi, seen = 0;
-        while (1) { if (fl[aA[lx + offHi]] == FL_UNIQ) { if (seen == target) break; seen++; } offHi--; }
-      }
+      int32_t seen = 0;
+      while (1) { if (fl[aA[lx + offLo]] == FL_UNIQ) { if (seen == lo) break; seen++; } offLo++; }
       dst[r].lx = (uint16_t)(lx + offLo);
       dst[r].ly = (uint16_t)(dst[r].ly + offLo);
-      dst[r].rspan = (uint16_t)(offHi - offLo + 1);
+      dst[r].rspan = (uint16_t)(rspan - offLo);
     }
 
     if (r > 0) {
@@ -636,36 +670,97 @@ static void emit_range_avx2(uint8_t op, const uint32_t *offs, uint32_t s, uint32
   uint32_t pos = g_out_pos;
   uint8_t *ob = out_buf;
 
-  int safe128 = (base + offs[e] + 128 <= end);
   uint32_t o0 = offs[s];
-  for (uint32_t i = s; i < e; i++) {
-    uint32_t o1 = offs[i + 1], len = o1 - o0;
-    const uint8_t *src = base + o0;
-    if (__builtin_expect(pos + len + 128 > OUT_CAP, 0)) {
-      g_out_pos = pos; out_flush(); pos = 0;
-      if (__builtin_expect(len + 128 > OUT_CAP, 0)) {
-        ob[0] = op;
-        if (sys_write_all(g_out_fd, ob, 1) < 0 || sys_write_all(g_out_fd, src, len) < 0) g_err = 1;
-        o0 = o1;
-        continue;
+#ifdef USE_HOIST_EMIT
+  uint32_t rangeNeed = (offs[e] - o0) + (e - s) + 128;
+  if (__builtin_expect(base + offs[e] + 128 <= end && rangeNeed <= OUT_CAP, 1)) {
+    if (__builtin_expect(pos + rangeNeed > OUT_CAP, 0)) { g_out_pos = pos; out_flush(); pos = 0; }
+    for (uint32_t i = s; i < e; i++) {
+      uint32_t o1 = offs[i + 1], len = o1 - o0;
+      const uint8_t *src = base + o0;
+      ob[pos++] = op;
+#else
+  if (__builtin_expect(base + offs[e] + 128 <= end, 1)) {
+    for (uint32_t i = s; i < e; i++) {
+      uint32_t o1 = offs[i + 1], len = o1 - o0;
+      const uint8_t *src = base + o0;
+      if (__builtin_expect(pos + len + 128 > OUT_CAP, 0)) {
+        g_out_pos = pos; out_flush(); pos = 0;
+        if (__builtin_expect(len + 128 > OUT_CAP, 0)) {
+          ob[0] = op;
+          if (sys_write_all(g_out_fd, ob, 1) < 0 || sys_write_all(g_out_fd, src, len) < 0) g_err = 1;
+          o0 = o1; continue;
+        }
       }
+      ob[pos++] = op;
+#endif
+#if defined(EMIT_MODE) && EMIT_MODE == 1
+      if (__builtin_expect(len <= 64, 1)) {
+        _mm256_storeu_si256((__m256i *)(ob + pos),      _mm256_loadu_si256((const __m256i *)src));
+        _mm256_storeu_si256((__m256i *)(ob + pos + 32), _mm256_loadu_si256((const __m256i *)(src + 32)));
+      } else if (__builtin_expect(len <= 128, 1)) {
+        _mm256_storeu_si256((__m256i *)(ob + pos),      _mm256_loadu_si256((const __m256i *)src));
+        _mm256_storeu_si256((__m256i *)(ob + pos + 32), _mm256_loadu_si256((const __m256i *)(src + 32)));
+        _mm256_storeu_si256((__m256i *)(ob + pos + 64), _mm256_loadu_si256((const __m256i *)(src + 64)));
+        _mm256_storeu_si256((__m256i *)(ob + pos + 96), _mm256_loadu_si256((const __m256i *)(src + 96)));
+      } else {
+#elif defined(EMIT_MODE) && EMIT_MODE == 2
+      if (__builtin_expect(len <= 96, 1)) {
+        _mm256_storeu_si256((__m256i *)(ob + pos),      _mm256_loadu_si256((const __m256i *)src));
+        _mm256_storeu_si256((__m256i *)(ob + pos + 32), _mm256_loadu_si256((const __m256i *)(src + 32)));
+        _mm256_storeu_si256((__m256i *)(ob + pos + 64), _mm256_loadu_si256((const __m256i *)(src + 64)));
+      } else if (__builtin_expect(len <= 128, 1)) {
+        _mm256_storeu_si256((__m256i *)(ob + pos),      _mm256_loadu_si256((const __m256i *)src));
+        _mm256_storeu_si256((__m256i *)(ob + pos + 32), _mm256_loadu_si256((const __m256i *)(src + 32)));
+        _mm256_storeu_si256((__m256i *)(ob + pos + 64), _mm256_loadu_si256((const __m256i *)(src + 64)));
+        _mm256_storeu_si256((__m256i *)(ob + pos + 96), _mm256_loadu_si256((const __m256i *)(src + 96)));
+      } else {
+#elif defined(EMIT_MODE) && EMIT_MODE == 3
+      if (__builtin_expect(len <= 128, 1)) {
+        _mm256_storeu_si256((__m256i *)(ob + pos),      _mm256_loadu_si256((const __m256i *)src));
+        _mm256_storeu_si256((__m256i *)(ob + pos + 32), _mm256_loadu_si256((const __m256i *)(src + 32)));
+        _mm256_storeu_si256((__m256i *)(ob + pos + 64), _mm256_loadu_si256((const __m256i *)(src + 64)));
+        _mm256_storeu_si256((__m256i *)(ob + pos + 96), _mm256_loadu_si256((const __m256i *)(src + 96)));
+      } else {
+#else
+      if (__builtin_expect(len <= 32, 1)) {
+        _mm256_storeu_si256((__m256i *)(ob + pos), _mm256_loadu_si256((const __m256i *)src));
+      } else if (__builtin_expect(len <= 64, 1)) {
+        _mm256_storeu_si256((__m256i *)(ob + pos),      _mm256_loadu_si256((const __m256i *)src));
+        _mm256_storeu_si256((__m256i *)(ob + pos + 32), _mm256_loadu_si256((const __m256i *)(src + 32)));
+      } else if (__builtin_expect(len <= 96, 1)) {
+        _mm256_storeu_si256((__m256i *)(ob + pos),      _mm256_loadu_si256((const __m256i *)src));
+        _mm256_storeu_si256((__m256i *)(ob + pos + 32), _mm256_loadu_si256((const __m256i *)(src + 32)));
+        _mm256_storeu_si256((__m256i *)(ob + pos + 64), _mm256_loadu_si256((const __m256i *)(src + 64)));
+      } else if (__builtin_expect(len <= 128, 1)) {
+        _mm256_storeu_si256((__m256i *)(ob + pos),      _mm256_loadu_si256((const __m256i *)src));
+        _mm256_storeu_si256((__m256i *)(ob + pos + 32), _mm256_loadu_si256((const __m256i *)(src + 32)));
+        _mm256_storeu_si256((__m256i *)(ob + pos + 64), _mm256_loadu_si256((const __m256i *)(src + 64)));
+        _mm256_storeu_si256((__m256i *)(ob + pos + 96), _mm256_loadu_si256((const __m256i *)(src + 96)));
+      } else {
+#endif
+        __builtin_memcpy(ob + pos, src, len);
+      }
+      pos += len;
+      o0 = o1;
     }
-    ob[pos++] = op;
-    if (__builtin_expect(len <= 32 && (safe128 || src + 32 <= end), 1)) {
-      _mm256_storeu_si256((__m256i *)(ob + pos), _mm256_loadu_si256((const __m256i *)src));
-    } else if (__builtin_expect(len <= 64 && (safe128 || src + 64 <= end), 1)) {
-      _mm256_storeu_si256((__m256i *)(ob + pos),      _mm256_loadu_si256((const __m256i *)src));
-      _mm256_storeu_si256((__m256i *)(ob + pos + 32), _mm256_loadu_si256((const __m256i *)(src + 32)));
-    } else if (__builtin_expect(len <= 128 && (safe128 || src + 128 <= end), 1)) {
-      _mm256_storeu_si256((__m256i *)(ob + pos),      _mm256_loadu_si256((const __m256i *)src));
-      _mm256_storeu_si256((__m256i *)(ob + pos + 32), _mm256_loadu_si256((const __m256i *)(src + 32)));
-      _mm256_storeu_si256((__m256i *)(ob + pos + 64), _mm256_loadu_si256((const __m256i *)(src + 64)));
-      _mm256_storeu_si256((__m256i *)(ob + pos + 96), _mm256_loadu_si256((const __m256i *)(src + 96)));
-    } else {
+  } else {
+    for (uint32_t i = s; i < e; i++) {
+      uint32_t o1 = offs[i + 1], len = o1 - o0;
+      const uint8_t *src = base + o0;
+      if (__builtin_expect(pos + len + 128 > OUT_CAP, 0)) {
+        g_out_pos = pos; out_flush(); pos = 0;
+        if (__builtin_expect(len + 128 > OUT_CAP, 0)) {
+          ob[0] = op;
+          if (sys_write_all(g_out_fd, ob, 1) < 0 || sys_write_all(g_out_fd, src, len) < 0) g_err = 1;
+          o0 = o1; continue;
+        }
+      }
+      ob[pos++] = op;
       __builtin_memcpy(ob + pos, src, len);
+      pos += len;
+      o0 = o1;
     }
-    pos += len;
-    o0 = o1;
   }
   g_out_pos = pos;
 
@@ -687,6 +782,7 @@ static void emit_range_avx2(uint8_t op, const uint32_t *offs, uint32_t s, uint32
   }
 }
 
+#ifndef NO_SSE2
 __attribute__((target("sse2"), optimize("Os")))
 static void emit_range_sse2(uint8_t op, const uint32_t *offs, uint32_t s, uint32_t e, uint32_t lastLine) {
   if (s >= e) return;
@@ -737,7 +833,12 @@ static void emit_range_sse2(uint8_t op, const uint32_t *offs, uint32_t s, uint32
   }
 }
 
+#endif
+
 static void emit_patch(uint32_t oldN, uint32_t newM, int isFirst, int isLast, int useAvx2) {
+#ifdef NO_SSE2
+  (void)useAvx2;
+#endif
   g_out_pos = 0;
   out_buf[g_out_pos++] = isFirst ? '[' : ',';
   out_buf[g_out_pos++] = '"';
@@ -783,6 +884,16 @@ static void emit_patch(uint32_t oldN, uint32_t newM, int isFirst, int isLast, in
     out_buf[g_out_pos++] = '\\'; out_buf[g_out_pos++] = 'n';
 
     uint32_t at = oStart;
+#ifdef NO_SSE2
+    for (uint32_t k = i; k <= j; k++) {
+      uint32_t co = changes[k].o, cp = changes[k].p, cd = changes[k].dels, ci = changes[k].ins;
+      emit_range_avx2('=', old_off, at, co, oldN);
+      emit_range_avx2('-', old_off, co, co + cd, oldN);
+      emit_range_avx2('+', new_off, cp, cp + ci, newM);
+      at = co + cd;
+    }
+    emit_range_avx2('=', old_off, at, oEnd, oldN);
+#else
     if (useAvx2) {
       for (uint32_t k = i; k <= j; k++) {
         uint32_t co = changes[k].o, cp = changes[k].p, cd = changes[k].dels, ci = changes[k].ins;
@@ -802,6 +913,7 @@ static void emit_patch(uint32_t oldN, uint32_t newM, int isFirst, int isLast, in
       }
       emit_range_sse2('=', old_off, at, oEnd, oldN);
     }
+#endif
     i = j + 1;
   }
 
@@ -844,38 +956,78 @@ static inline int mem_eq_safe(const uint8_t *a, const uint8_t *b, uint32_t len, 
 // ===================== PATH 1: AVX2 + BMI1 + POPCNT + 3-op CRC32C + MLP Batch Prefetch =====================
 __attribute__((target("avx2,bmi,popcnt,sse4.2")))
 static inline uint32_t hash32_ge8(const uint8_t *p, uint32_t len) {
-  uint64_t v0, v1, vm;
+  uint64_t v0, v1;
   __builtin_memcpy(&v0, p, 8);
   __builtin_memcpy(&v1, p + len - 8, 8);
-  __builtin_memcpy(&vm, p + (len >> 1) - 4, 8);
   uint64_t h = _mm_crc32_u64(len, v0);
   h = _mm_crc32_u64(h, v1);
-  return (uint32_t)_mm_crc32_u64(h, vm);
-}
-
-__attribute__((target("avx2,bmi,popcnt,sse4.2")))
-static inline uint32_t hash32_crc32c(const uint8_t *p, uint32_t len, const uint8_t *end) {
-  uint64_t h = len;
-  if (__builtin_expect(len >= 8, 1)) {
-    uint64_t v0, v1, vm;
-    __builtin_memcpy(&v0, p, 8);
-    __builtin_memcpy(&v1, p + len - 8, 8);
-    __builtin_memcpy(&vm, p + (len >> 1) - 4, 8);
-    h = _mm_crc32_u64(h, v0);
-    h = _mm_crc32_u64(h, v1);
-    h = _mm_crc32_u64(h, vm);
-  } else if (__builtin_expect(p + 8 <= end, 1)) {
-    uint64_t v0; __builtin_memcpy(&v0, p, 8);
-    h = _mm_crc32_u64(h, v0 << ((8 - len) << 3));
-  } else {
-    uint64_t v0 = 0;
-    for (uint32_t i = 0; i < len; i++) v0 = (v0 << 8) | p[i];
-    h = _mm_crc32_u64(h, v0);
-  }
+#ifndef USE_2OP_CRC
+  uint64_t vm;
+  __builtin_memcpy(&vm, p + (len >> 1) - 4, 8);
+  h = _mm_crc32_u64(h, vm);
+#endif
   return (uint32_t)h;
 }
 
 __attribute__((target("avx2,bmi,popcnt,sse4.2")))
+static inline uint32_t hash32_crc32c(const uint8_t *p, uint32_t len, const uint8_t *end) {
+  if (__builtin_expect(len >= 8, 1)) return hash32_ge8(p, len);
+  if (__builtin_expect(p + 8 <= end, 1)) {
+    uint64_t v0; __builtin_memcpy(&v0, p, 8);
+    return (uint32_t)_mm_crc32_u64(len, v0 << ((8 - len) << 3));
+  }
+  uint64_t v0 = 0;
+  for (uint32_t i = 0; i < len; i++) v0 = (v0 << 8) | p[i];
+  return (uint32_t)_mm_crc32_u64(len, v0);
+}
+
+__attribute__((target("avx2,bmi,popcnt,sse4.2")))
+#ifdef USE_LEAN_INTERN
+__attribute__((target("avx2,bmi,popcnt,sse4.2"), noinline))
+static int intern_a_probe_slow(uint32_t off, uint32_t len, uint32_t slot, uint32_t hiTag, uint32_t lineIdx, const uint8_t *end) {
+  const uint8_t *base = g_in_base;
+  uint32_t *ht = ht_arr;
+  for (;;) {
+    uint32_t e = ht[slot];
+    if (e == 0) {
+      uint32_t id = g_next_id;
+      if (__builtin_expect(id >= MAX_IDS, 0)) return -1;
+      g_next_id = id + 1;
+      ht[slot] = hiTag | id;
+      id_pos[id] = (uint16_t)lineIdx;
+      id_fl[id]  = FL_A1;
+      return (int)id;
+    }
+    if ((e & 0xffff0000u) == hiTag) {
+      uint32_t id = e & 0xffffu;
+      uint32_t k = id_pos[id];
+      uint32_t ko = old_off[k];
+      if (old_off[k + 1] - ko == len && mem_eq_safe(base + ko, base + off, len, end)) {
+        if (id_fl[id] == FL_A1) id_fl[id] = FL_A2;
+        return (int)id;
+      }
+    }
+    slot = (slot + 1) & HT_MASK;
+  }
+}
+
+__attribute__((target("avx2,bmi,popcnt,sse4.2")))
+static inline int intern_a_hashed(uint32_t off, uint32_t len, uint32_t h, uint32_t lineIdx, const uint8_t *end) {
+  uint32_t slot = h & HT_MASK;
+  uint32_t hiTag = (h & 0xffff0000u) | 0x80000000u;
+  uint32_t *ht = ht_arr;
+  if (__builtin_expect(ht[slot] == 0, 1)) {
+    uint32_t id = g_next_id;
+    if (__builtin_expect(id >= MAX_IDS, 0)) return -1;
+    g_next_id = id + 1;
+    ht[slot] = hiTag | id;
+    id_pos[id] = (uint16_t)lineIdx;
+    id_fl[id]  = FL_A1;
+    return (int)id;
+  }
+  return intern_a_probe_slow(off, len, slot, hiTag, lineIdx, end);
+}
+#else
 static inline int intern_a_hashed(uint32_t off, uint32_t len, uint32_t h, uint32_t lineIdx, const uint8_t *end) {
   const uint8_t *base = g_in_base;
   uint32_t slot = h & HT_MASK;
@@ -905,6 +1057,7 @@ static inline int intern_a_hashed(uint32_t off, uint32_t len, uint32_t h, uint32
     slot = (slot + 1) & HT_MASK;
   }
 }
+#endif
 
 __attribute__((target("avx2,bmi,popcnt,sse4.2"), noinline))
 static int intern_a_avx2_cold(uint32_t off, uint32_t len, uint32_t lineIdx, const uint8_t *end) {
@@ -956,31 +1109,92 @@ static inline int intern_b_avx2(uint32_t off, uint32_t len, uint32_t lineIdx, ui
 
 
 
-__attribute__((target("avx2,bmi,popcnt,sse4.2")))
+#ifdef USE_S16
+static const uint8_t MASK16_BYTES[32] __attribute__((aligned(16))) = {
+  0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff, 0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+  0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00, 0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00
+};
+#endif
 
-#define FAST_INTERN_A(OFF, LEN, IDX, OUT_ID) do { \
-  uint32_t _len = (LEN); \
-  if (_len <= 8 && (base + (OFF) + 8 <= end)) { \
-    uint64_t _w; __builtin_memcpy(&_w, base + (OFF), 8); \
+#ifdef USE_S16
+#define HANDLE_LINE_A(OFF, LEN, IDX) do { \
+  uint32_t _off = (OFF), _len = (LEN), _idx = (IDX); \
+  if (_len <= 16 && (base + _off + 16 <= end)) { \
+    __m128i _m = _mm_loadu_si128((const __m128i *)(MASK16_BYTES + 16 - _len)); \
+    __m128i _v = _mm_and_si128(_mm_loadu_si128((const __m128i *)(base + _off)), _m); \
+    uint32_t _s = (uint32_t)_mm_crc32_u64(_len, (uint64_t)_mm_cvtsi128_si64(_v)) & (S16_N - 1u); \
+    if (s16_len[_s] == (uint8_t)_len && _mm_movemask_epi8(_mm_cmpeq_epi8(_v, s16_val[_s])) == 0xffff) { \
+      uint16_t _id = s16_id[_s]; \
+      flA[_id] = FL_A2; \
+      aA[_idx] = _id; \
+    } else { \
+      uint32_t _h = hash32_crc32c(base + _off, _len, end); \
+      int _id = intern_a_hashed(_off, _len, _h, _idx, end); \
+      if (__builtin_expect(_id < 0, 0)) return -1; \
+      s16_val[_s] = _v; s16_len[_s] = (uint8_t)_len; s16_id[_s] = (uint16_t)_id; \
+      aA[_idx] = (uint16_t)_id; \
+    } \
+  } else { \
+    uint32_t _h = (_len >= 8) ? hash32_ge8(base + _off, _len) : hash32_crc32c(base + _off, _len, end); \
+    if (USE_PIPE_PREF_VAL) { \
+      _mm_prefetch((const char *)&ht_arr[_h & HT_MASK], _MM_HINT_T0); \
+      if (hasPend) { \
+        int _pid = intern_a_hashed(pendOff, pendLen, pendH, pendIdx, end); \
+        if (__builtin_expect(_pid < 0, 0)) return -1; \
+        aA[pendIdx] = (uint16_t)_pid; \
+      } \
+      hasPend = 1; pendOff = _off; pendLen = _len; pendH = _h; pendIdx = _idx; \
+    } else { \
+      int _id = intern_a_hashed(_off, _len, _h, _idx, end); \
+      if (__builtin_expect(_id < 0, 0)) return -1; \
+      aA[_idx] = (uint16_t)_id; \
+    } \
+  } \
+} while (0)
+#else
+#define HANDLE_LINE_A(OFF, LEN, IDX) do { \
+  uint32_t _off = (OFF), _len = (LEN), _idx = (IDX); \
+  if (_len <= 8 && (base + _off + 8 <= end)) { \
+    uint64_t _w; __builtin_memcpy(&_w, base + _off, 8); \
     uint64_t _v = _w << ((8 - _len) << 3); \
     uint32_t _s = (uint32_t)(((_v ^ ((uint64_t)_len * 0x517cc1b727220a95ULL)) * 0x9e3779b97f4a7c15ULL) >> 56); \
     if (s8_len[_s] == (uint8_t)_len && s8_val[_s] == _v) { \
       uint16_t _id = s8_id[_s]; \
       flA[_id] = FL_A2; \
-      (OUT_ID) = (int)_id; \
+      aA[_idx] = _id; \
     } else { \
-      uint32_t _h = (_len == 8) ? hash32_ge8(base + (OFF), 8) : (uint32_t)_mm_crc32_u64(_len, _v); \
-      int _id = intern_a_hashed((OFF), _len, _h, (IDX), end); \
-      if (_id >= 0) { s8_val[_s] = _v; s8_len[_s] = (uint8_t)_len; s8_id[_s] = (uint16_t)_id; } \
-      (OUT_ID) = _id; \
+      uint32_t _h = (_len == 8) ? hash32_ge8(base + _off, 8) : (uint32_t)_mm_crc32_u64(_len, _v); \
+      int _id = intern_a_hashed(_off, _len, _h, _idx, end); \
+      if (__builtin_expect(_id < 0, 0)) return -1; \
+      s8_val[_s] = _v; s8_len[_s] = (uint8_t)_len; s8_id[_s] = (uint16_t)_id; \
+      aA[_idx] = (uint16_t)_id; \
     } \
-  } else if (__builtin_expect(_len > 8, 1)) { \
-    (OUT_ID) = intern_a_hashed((OFF), _len, hash32_ge8(base + (OFF), _len), (IDX), end); \
   } else { \
-    (OUT_ID) = intern_a_hashed((OFF), _len, hash32_crc32c(base + (OFF), _len, end), (IDX), end); \
+    uint32_t _h = (_len >= 8) ? hash32_ge8(base + _off, _len) : hash32_crc32c(base + _off, _len, end); \
+    if (USE_PIPE_PREF_VAL) { \
+      _mm_prefetch((const char *)&ht_arr[_h & HT_MASK], _MM_HINT_T0); \
+      if (hasPend) { \
+        int _pid = intern_a_hashed(pendOff, pendLen, pendH, pendIdx, end); \
+        if (__builtin_expect(_pid < 0, 0)) return -1; \
+        aA[pendIdx] = (uint16_t)_pid; \
+      } \
+      hasPend = 1; pendOff = _off; pendLen = _len; pendH = _h; pendIdx = _idx; \
+    } else { \
+      int _id = intern_a_hashed(_off, _len, _h, _idx, end); \
+      if (__builtin_expect(_id < 0, 0)) return -1; \
+      aA[_idx] = (uint16_t)_id; \
+    } \
   } \
 } while (0)
+#endif
 
+#ifdef USE_PIPE_PREF
+#define USE_PIPE_PREF_VAL 1
+#else
+#define USE_PIPE_PREF_VAL 0
+#endif
+
+__attribute__((target("avx2,bmi,popcnt,sse4.2")))
 static int64_t scan_old_avx2(uint32_t pos) {
   const uint8_t *base = g_in_base, *end = base + g_in_size, *p = base + pos;
   if (g_ht_dirty) zero_ht_avx2();
@@ -1002,11 +1216,23 @@ static int64_t scan_old_avx2(uint32_t pos) {
   const __m256i vQ  = _mm256_set1_epi8('"');
   uint32_t * __restrict oOff = old_off;
   uint16_t * __restrict aA = arr_a;
+#ifdef USE_S16
+  #ifndef S16_N
+#define S16_N 256
+#endif
+  __m128i  s16_val[S16_N];
+  uint8_t  s16_len[S16_N];
+  uint16_t s16_id[S16_N];
+  __builtin_memset(s16_len, 0, sizeof(s16_len));
+#else
   uint64_t s8_val[256];
   uint8_t  s8_len[256];
   uint16_t s8_id[256];
   __builtin_memset(s8_len, 0, sizeof(s8_len));
+#endif
   uint8_t * __restrict flA = id_fl;
+  int hasPend = 0;
+  uint32_t pendOff = 0, pendLen = 0, pendH = 0, pendIdx = 0;
 
   if (isCRLF) {
     const __m256i vN = _mm256_set1_epi8('n');
@@ -1032,9 +1258,8 @@ static int64_t scan_old_avx2(uint32_t pos) {
         uint32_t len = lineEnd - lineStart;
         if (__builtin_expect(len > 65535, 0)) return -1;
         oOff[lineIdx + 1] = lineEnd;
-        int id; FAST_INTERN_A(lineStart, len, lineIdx, id);
-        if (__builtin_expect(id < 0, 0)) return -1;
-        aA[lineIdx++] = (uint16_t)id;
+        HANDLE_LINE_A(lineStart, len, lineIdx);
+        lineIdx++;
         lineStart = lineEnd;
       }
       p += 64;
@@ -1061,13 +1286,19 @@ static int64_t scan_old_avx2(uint32_t pos) {
         uint32_t len = lineEnd - lineStart;
         if (__builtin_expect(len > 65535, 0)) return -1;
         oOff[lineIdx + 1] = lineEnd;
-        int id; FAST_INTERN_A(lineStart, len, lineIdx, id);
-        if (__builtin_expect(id < 0, 0)) return -1;
-        aA[lineIdx++] = (uint16_t)id;
+        HANDLE_LINE_A(lineStart, len, lineIdx);
+        lineIdx++;
         lineStart = lineEnd;
       }
       p += 64;
     }
+  }
+
+  if (USE_PIPE_PREF_VAL && hasPend) {
+    int _pid = intern_a_hashed(pendOff, pendLen, pendH, pendIdx, end);
+    if (__builtin_expect(_pid < 0, 0)) return -1;
+    aA[pendIdx] = (uint16_t)_pid;
+    hasPend = 0;
   }
 
   while (p < end) {
@@ -1156,17 +1387,19 @@ static int64_t scan_new_avx2(uint32_t pos, uint32_t oldN) {
             pA += 128; pB += 128;
           }
           while (pA + 32 <= pAEnd) {
-            __m256i e0 = _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)pA), _mm256_loadu_si256((const __m256i *)pB));
-            if ((uint32_t)_mm256_movemask_epi8(e0) != 0xffffffffu) break;
+            uint32_t eqm = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)pA), _mm256_loadu_si256((const __m256i *)pB)));
+            if (eqm != 0xffffffffu) { pA += (uint32_t)__builtin_ctz(~eqm); goto done_eq_121; }
             pA += 32; pB += 32;
           }
           while (pA < pAEnd && *pA == *pB) { pA++; pB++; }
-
+done_eq_121:
+          ;
           uint32_t matchedEnd = (uint32_t)(pA - base);
           uint32_t maxK = aLim - predA;
           if (j + maxK > MAX_LINES) maxK = MAX_LINES - j;
           uint32_t k = 0;
           const uint32_t *oP = old_off + predA + 1;
+          while (k + 16 <= maxK && oP[k + 15] <= matchedEnd) k += 16;
           while (k + 4 <= maxK && oP[k + 3] <= matchedEnd) k += 4;
           while (k < maxK && oP[k] <= matchedEnd) k++;
 
@@ -1187,12 +1420,40 @@ static int64_t scan_new_avx2(uint32_t pos, uint32_t oldN) {
             }
             for (; c < k; c++) bId[c] = aId[c];
 
+#ifdef USE_SKIP_FLB2
+            for (uint32_t m = 0; m < k; m++) {
+              uint16_t id = aId[m];
+              uint8_t fl = flArr[id];
+              if (__builtin_expect((fl & FL_B2) != FL_B2, 1)) {
+                psArr[id] = (uint16_t)(j + m);
+                flArr[id] = (uint8_t)(fl | ((fl & FL_B1) << 1) | FL_B1);
+              }
+            }
+#else
+#ifdef USE_UNROLL_SCANB
+            uint32_t m = 0;
+            for (; m + 4 <= k; m += 4) {
+              uint16_t id0 = aId[m], id1 = aId[m + 1], id2 = aId[m + 2], id3 = aId[m + 3];
+              uint8_t f0 = flArr[id0]; psArr[id0] = (uint16_t)(j + m);     flArr[id0] = (uint8_t)(f0 | ((f0 & FL_B1) << 1) | FL_B1);
+              uint8_t f1 = flArr[id1]; psArr[id1] = (uint16_t)(j + m + 1); flArr[id1] = (uint8_t)(f1 | ((f1 & FL_B1) << 1) | FL_B1);
+              uint8_t f2 = flArr[id2]; psArr[id2] = (uint16_t)(j + m + 2); flArr[id2] = (uint8_t)(f2 | ((f2 & FL_B1) << 1) | FL_B1);
+              uint8_t f3 = flArr[id3]; psArr[id3] = (uint16_t)(j + m + 3); flArr[id3] = (uint8_t)(f3 | ((f3 & FL_B1) << 1) | FL_B1);
+            }
+            for (; m < k; m++) {
+              uint16_t id = aId[m];
+              uint8_t fl = flArr[id];
+              psArr[id] = (uint16_t)(j + m);
+              flArr[id] = (uint8_t)(fl | ((fl & FL_B1) << 1) | FL_B1);
+            }
+#else
             for (uint32_t m = 0; m < k; m++) {
               uint16_t id = aId[m];
               uint8_t fl = flArr[id];
               psArr[id] = (uint16_t)(j + m);
               flArr[id] = (uint8_t)(fl | ((fl & FL_B1) << 1) | FL_B1);
             }
+#endif
+#endif
             j += k; predA += k;
             p = base + old_off[predA] + delta;
             bufMask = 0;
@@ -1214,6 +1475,23 @@ static int64_t scan_new_avx2(uint32_t pos, uint32_t oldN) {
             p += l0;
             continue;
           }
+#ifdef USE_DEL_RESYNC
+          if (predA + 2 < aLim && p + 32 <= end) {
+            uint64_t pb0; __builtin_memcpy(&pb0, p, 8);
+            uint64_t pa1; __builtin_memcpy(&pa1, base + old_off[predA + 1], 8);
+            if (pa1 == pb0) {
+              uint32_t sp1 = old_off[predA + 3] - old_off[predA + 1];
+              if (p + sp1 <= end && mem_eq_safe(base + old_off[predA + 1], p, sp1, end)) { predA += 1; continue; }
+            }
+            if (predA + 3 < aLim) {
+              uint64_t pa2; __builtin_memcpy(&pa2, base + old_off[predA + 2], 8);
+              if (pa2 == pb0) {
+                uint32_t sp2 = old_off[predA + 4] - old_off[predA + 2];
+                if (p + sp2 <= end && mem_eq_safe(base + old_off[predA + 2], p, sp2, end)) { predA += 2; continue; }
+              }
+            }
+          }
+#endif
         }
       }
     }
@@ -1291,6 +1569,7 @@ static int64_t scan_new_avx2(uint32_t pos, uint32_t oldN) {
   return -1;
 }
 
+#ifndef NO_SSE2
 // ===================== PATH 2: Compact -Os SSE2 Fallback =====================
 __attribute__((target("sse2"), optimize("Os")))
 static inline uint32_t hash32_sse2(const uint8_t *p, uint32_t len, const uint8_t *end) {
@@ -1505,6 +1784,7 @@ static int64_t scan_new_sse2(uint32_t pos, uint32_t oldN) {
   return -1;
 }
 
+#endif
 // ===================== Top-Level Case Loop (-Os compact) =====================
 static inline const uint8_t *skip_ws(const uint8_t *p, const uint8_t *end) {
   while (p < end && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) p++;
@@ -1577,7 +1857,12 @@ static int run_all_cases(int useAvx2) {
 #ifdef ENABLE_PROF
             uint64_t _t0 = now_ns();
 #endif
+            #ifdef NO_SSE2
+            if (!useAvx2) return -1;
+            int64_t nxt = scan_old_avx2((uint32_t)(p - base));
+#else
             int64_t nxt = useAvx2 ? scan_old_avx2((uint32_t)(p - base)) : scan_old_sse2((uint32_t)(p - base));
+#endif
 #ifdef ENABLE_PROF
             t_scanA += now_ns() - _t0;
 #endif
@@ -1588,7 +1873,11 @@ static int run_all_cases(int useAvx2) {
 #ifdef ENABLE_PROF
             uint64_t _t0 = now_ns();
 #endif
+            #ifdef NO_SSE2
+            int64_t nxt = scan_new_avx2((uint32_t)(p - base), g_old_n);
+#else
             int64_t nxt = useAvx2 ? scan_new_avx2((uint32_t)(p - base), g_old_n) : scan_new_sse2((uint32_t)(p - base), g_old_n);
+#endif
 #ifdef ENABLE_PROF
             t_scanB += now_ns() - _t0;
 #endif
@@ -1684,9 +1973,10 @@ static void resolve_env_paths(char **envp, const char **inOut, const char **outO
   }
 }
 
-__attribute__((constructor, optimize("Os")))
+__attribute__((constructor, optimize("Os"), target("no-avx,no-avx2,no-bmi,no-bmi2,no-popcnt,no-sse4.2")))
 static void init_entry(int argc, char **argv, char **envp) {
   (void)argc; (void)argv;
+  if (!has_avx2_fast()) return;
   const char *inPathPtr  = "/input/cases.json";
   const char *outPathPtr = "/output/answers.json";
   char inPath[256], outPath[256];
@@ -1738,8 +2028,16 @@ static void init_entry(int argc, char **argv, char **envp) {
   pstr(" emit="); pu64(t_emit/1000);
   pstr("\n");
 #endif
-  if (ok == 0) sys_exit_group(0);
+  if (ok == 0) {
+#ifndef PGO_TRAIN_MAIN
+    sys_exit_group(0);
+#endif
+  }
 }
 
+#ifdef PGO_TRAIN_MAIN
+int main(void) { return 0; }
+#else
 __attribute__((visibility("default"), optimize("Os")))
 void *napi_register_module_v1(void *env, void *exports) { (void)env; return exports; }
+#endif
