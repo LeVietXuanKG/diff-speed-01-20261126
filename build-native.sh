@@ -6,5 +6,6 @@ gcc -O3 -std=c11 -mtune=skylake -fomit-frame-pointer -mavx2 -mbmi -mbmi2 -mpopcn
     -Wall -Wextra -Werror \
     -Wl,--gc-sections,-z,now,-z,norelro,-z,noseparate-code,-s \
     -DOUT_CAP=262144 -DEMIT_MODE=2 -DUSE_S16 -DUSE_PIPE_PREF -DNO_SSE2 \
+    -DUSE_P80 -DUSE_LIS_I2 -DUSE_FAST_SCANB -DUSE_FUSED16_SCANB \
     native.c -o d.node
 ls -la d.node
