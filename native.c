@@ -16,21 +16,18 @@
 
 #ifndef PGO_TRAIN_MAIN
 __attribute__((visibility("hidden")))
-__attribute__((target("no-avx,no-avx2,no-bmi,no-bmi2,no-popcnt,no-sse4.2")))
 void *memcpy(void *dst, const void *src, size_t n) {
   void *d = dst;
   __asm__ volatile("rep movsb" : "+D"(d), "+S"(src), "+c"(n) :: "memory");
   return dst;
 }
 __attribute__((visibility("hidden")))
-__attribute__((target("no-avx,no-avx2,no-bmi,no-bmi2,no-popcnt,no-sse4.2")))
 void *memset(void *dst, int c, size_t n) {
   void *d = dst;
   __asm__ volatile("rep stosb" : "+D"(d), "+c"(n) : "a"((uint8_t)c) : "memory");
   return dst;
 }
 #endif
-__attribute__((target("no-avx,no-avx2,no-bmi,no-bmi2,no-popcnt,no-sse4.2")))
 static inline int eq_prefix(const char *a, const char *b, size_t n) {
   for (size_t i = 0; i < n; i++) if (a[i] != b[i]) return 0;
   return 1;
@@ -108,16 +105,7 @@ static inline long sys_fstat_size(long fd, uint64_t *size_out) {
   return 0;
 }
 static inline const uint8_t *sys_mmap_ro(long fd, size_t len) {
-#if defined(MMAP_SH_NOPOP)
-  long r = sc6(SYS_mmap, 0, (long)len, PROT_READ, MAP_SHARED, fd, 0);
-#elif defined(MMAP_PR_NOPOP)
-  long r = sc6(SYS_mmap, 0, (long)len, PROT_READ, MAP_PRIVATE, fd, 0);
-#elif defined(MMAP_SH_SEQ)
-  long r = sc6(SYS_mmap, 0, (long)len, PROT_READ, MAP_SHARED, fd, 0);
-  if (!(r < 0 && r >= -4095)) sc3(28 /* SYS_madvise */, r, (long)len, 2 /* MADV_SEQUENTIAL */);
-#else
   long r = sc6(SYS_mmap, 0, (long)len, PROT_READ, MAP_SHARED | MAP_POPULATE, fd, 0);
-#endif
   if (r < 0 && r >= -4095)
     r = sc6(SYS_mmap, 0, (long)len, PROT_READ, MAP_PRIVATE | MAP_POPULATE, fd, 0);
   if (r < 0 && r >= -4095) {
@@ -166,25 +154,14 @@ static int has_avx2_fast(void) {
 }
 
 // ===================== Zero-BSS Single-MMAP Overlaid Workspace =====================
-#ifndef S16_N
-#define S16_N 256
-#endif
-#ifdef USE_TIGHT_MAX
-#define MAX_LINES       40960
-#define MAX_UNIQ        34000
-#define MAX_IDS         44000
-#else
 #define MAX_LINES       43520
 #define MAX_UNIQ        34000
 #define MAX_IDS         48000
-#endif
-#ifndef HT_BITS
 #define HT_BITS         16
-#endif
 #define HT_SIZE         (1u << HT_BITS)
 #define HT_MASK         (HT_SIZE - 1u)
 #define MAX_RUNS        4096
-#define MAX_CHANGES     8192
+#define MAX_CHANGES     14000
 #define MYERS_MAX_D     2048
 #define MYERS_MAX_NODES 16384
 #define MYERS_SENTINEL  (-0x40000000)
@@ -209,11 +186,6 @@ typedef struct {
       union {
         struct {
           uint32_t ht[HT_SIZE] __attribute__((aligned(32)));
-#ifdef USE_STACK_S16B
-          __m128i  s16_val[S16_N] __attribute__((aligned(16)));
-          uint16_t s16_id[S16_N];
-          uint8_t  s16_len[S16_N];
-#endif
         } scan;
         struct {
           RunRec   runs_rev[MAX_RUNS];
@@ -516,11 +488,7 @@ done_diag_121:
       ulen += isU;
       lastX = isU ? t : lastX;
     }
-#ifdef USE_LIS_I2
-    i = i2;
-#else
     i = lastX + 1;
-#endif
 #endif
 
     uint32_t span = lastX - x0 + 1;
@@ -686,21 +654,15 @@ static int solve_gaps(uint32_t pre, uint32_t endA, uint32_t endB, uint32_t numRu
     uint32_t cp = 0;
     while (curA < tgtA && curB < tgtB && arr_a[curA] == arr_b[curB]) { curA++; curB++; cp++; }
     if (cp) { g_cur_o += cp; g_cur_p += cp; }
-    if (curA < tgtA || curB < tgtB) {
-      uint32_t dA = tgtA - curA, dB = tgtB - curB;
-      if (dA == 0) emit_change(0, dB);
-      else if (dB == 0) emit_change(dA, 0);
-      else if (dA == 1 && dB == 1) emit_change(1, 1);
-      else if (myers_gap(curA, tgtA, curB, tgtB)) return 1;
-    }
+    if (curA < tgtA || curB < tgtB) { if (myers_gap(curA, tgtA, curB, tgtB)) return 1; }
     if (r < numRuns) { g_cur_o += rspan; g_cur_p += rspan; curA = tgtA + rspan; curB = tgtB + rspan; }
   }
   return g_err;
 }
 
 // ===================== Patch Emitter (Single-YMM <=32B + 64B AVX2 on 800 KiB out_buf!) =====================
-__attribute__((target("avx2"), always_inline))
-static inline void emit_range_avx2(uint8_t op, const uint32_t *offs, uint32_t s, uint32_t e, uint32_t lastLine) {
+__attribute__((target("avx2")))
+static void emit_range_avx2(uint8_t op, const uint32_t *offs, uint32_t s, uint32_t e, uint32_t lastLine) {
   if (s >= e) return;
   int hasLast = 0;
   if (e == lastLine) { hasLast = 1; e--; }
@@ -1155,16 +1117,9 @@ static const uint8_t MASK16_BYTES[32] __attribute__((aligned(16))) = {
 #endif
 
 #ifdef USE_S16
-#ifdef USE_P80
-#define S16_COND (_len <= 16)
-#define H_LONG   hash32_ge8(base + _off, _len)
-#else
-#define S16_COND (_len <= 16 && (base + _off + 16 <= end))
-#define H_LONG   ((_len >= 8) ? hash32_ge8(base + _off, _len) : hash32_crc32c(base + _off, _len, end))
-#endif
 #define HANDLE_LINE_A(OFF, LEN, IDX) do { \
   uint32_t _off = (OFF), _len = (LEN), _idx = (IDX); \
-  if (S16_COND) { \
+  if (_len <= 16 && (base + _off + 16 <= end)) { \
     __m128i _m = _mm_loadu_si128((const __m128i *)(MASK16_BYTES + 16 - _len)); \
     __m128i _v = _mm_and_si128(_mm_loadu_si128((const __m128i *)(base + _off)), _m); \
     uint32_t _s = (uint32_t)_mm_crc32_u64(_len, (uint64_t)_mm_cvtsi128_si64(_v)) & (S16_N - 1u); \
@@ -1180,28 +1135,15 @@ static const uint8_t MASK16_BYTES[32] __attribute__((aligned(16))) = {
       aA[_idx] = (uint16_t)_id; \
     } \
   } else { \
-    uint32_t _h = H_LONG; \
-    if (USE_PIPE2_VAL) { \
-      _mm_prefetch((const char *)&ht_arr[_h & HT_MASK], _MM_HINT_T0); \
-      if (hasPend >= 2) { \
-        int _pid = intern_a_hashed(pendOff0, pendLen0, pendH0, pendIdx0, end); \
-        if (__builtin_expect(_pid < 0, 0)) return -1; \
-        aA[pendIdx0] = (uint16_t)_pid; \
-        pendOff0 = pendOff1; pendLen0 = pendLen1; pendH0 = pendH1; pendIdx0 = pendIdx1; \
-        pendOff1 = _off; pendLen1 = _len; pendH1 = _h; pendIdx1 = _idx; \
-      } else if (hasPend == 1) { \
-        pendOff1 = _off; pendLen1 = _len; pendH1 = _h; pendIdx1 = _idx; hasPend = 2; \
-      } else { \
-        pendOff0 = _off; pendLen0 = _len; pendH0 = _h; pendIdx0 = _idx; hasPend = 1; \
-      } \
-    } else if (USE_PIPE_PREF_VAL) { \
+    uint32_t _h = (_len >= 8) ? hash32_ge8(base + _off, _len) : hash32_crc32c(base + _off, _len, end); \
+    if (USE_PIPE_PREF_VAL) { \
       _mm_prefetch((const char *)&ht_arr[_h & HT_MASK], _MM_HINT_T0); \
       if (hasPend) { \
-        int _pid = intern_a_hashed(pendOff0, pendLen0, pendH0, pendIdx0, end); \
+        int _pid = intern_a_hashed(pendOff, pendLen, pendH, pendIdx, end); \
         if (__builtin_expect(_pid < 0, 0)) return -1; \
-        aA[pendIdx0] = (uint16_t)_pid; \
+        aA[pendIdx] = (uint16_t)_pid; \
       } \
-      hasPend = 1; pendOff0 = _off; pendLen0 = _len; pendH0 = _h; pendIdx0 = _idx; \
+      hasPend = 1; pendOff = _off; pendLen = _len; pendH = _h; pendIdx = _idx; \
     } else { \
       int _id = intern_a_hashed(_off, _len, _h, _idx, end); \
       if (__builtin_expect(_id < 0, 0)) return -1; \
@@ -1251,13 +1193,6 @@ static const uint8_t MASK16_BYTES[32] __attribute__((aligned(16))) = {
 #else
 #define USE_PIPE_PREF_VAL 0
 #endif
-#ifdef USE_PIPE2
-#define USE_PIPE2_VAL 1
-#else
-#define USE_PIPE2_VAL 0
-#endif
-
-
 
 __attribute__((target("avx2,bmi,popcnt,sse4.2")))
 static int64_t scan_old_avx2(uint32_t pos) {
@@ -1285,17 +1220,10 @@ static int64_t scan_old_avx2(uint32_t pos) {
   #ifndef S16_N
 #define S16_N 256
 #endif
-#ifdef USE_STACK_S16B
-  __m128i  * __restrict s16_val = W->u.w.p.scan.s16_val;
-  uint8_t  * __restrict s16_len = W->u.w.p.scan.s16_len;
-  uint16_t * __restrict s16_id  = W->u.w.p.scan.s16_id;
-  __builtin_memset(s16_len, 0, S16_N);
-#else
   __m128i  s16_val[S16_N];
   uint8_t  s16_len[S16_N];
   uint16_t s16_id[S16_N];
   __builtin_memset(s16_len, 0, sizeof(s16_len));
-#endif
 #else
   uint64_t s8_val[256];
   uint8_t  s8_len[256];
@@ -1304,13 +1232,12 @@ static int64_t scan_old_avx2(uint32_t pos) {
 #endif
   uint8_t * __restrict flA = id_fl;
   int hasPend = 0;
-  uint32_t pendOff0 = 0, pendLen0 = 0, pendH0 = 0, pendIdx0 = 0;
-  uint32_t pendOff1 = 0, pendLen1 = 0, pendH1 = 0, pendIdx1 = 0;
+  uint32_t pendOff = 0, pendLen = 0, pendH = 0, pendIdx = 0;
 
   if (isCRLF) {
     const __m256i vN = _mm256_set1_epi8('n');
     const __m256i vR = _mm256_set1_epi8('r');
-    while (p + 80 <= end) {
+    while (p + 65 <= end) {
       __m256i c0 = _mm256_loadu_si256((const __m256i *)p);
       __m256i c1 = _mm256_loadu_si256((const __m256i *)(p + 32));
       __m256i n0 = _mm256_loadu_si256((const __m256i *)(p + 1));
@@ -1323,50 +1250,9 @@ static int64_t scan_old_avx2(uint32_t pos) {
 
       uint64_t mask = (uint32_t)_mm256_movemask_epi8(_mm256_and_si256(bs0, isN0))
                     | ((uint64_t)(uint32_t)_mm256_movemask_epi8(_mm256_and_si256(bs1, isN1)) << 32);
-#ifdef USE_HOIST_SCANA
-      if (__builtin_expect(lineIdx + 64 >= MAX_LINES, 0)) return -1;
       while (mask) {
         uint32_t bit = (uint32_t)__builtin_ctzll(mask);
         mask &= mask - 1;
-        uint32_t lineEnd = (uint32_t)((p - base) + bit + 2);
-        uint32_t len = lineEnd - lineStart;
-        if (__builtin_expect(len > 65535, 0)) return -1;
-        oOff[lineIdx + 1] = lineEnd;
-        HANDLE_LINE_A(lineStart, len, lineIdx);
-        lineIdx++;
-        lineStart = lineEnd;
-      }
-#else
-      while (mask) {
-        uint32_t bit = (uint32_t)__builtin_ctzll(mask);
-        mask &= mask - 1;
-        if (__builtin_expect(lineIdx >= MAX_LINES, 0)) return -1;
-        uint32_t lineEnd = (uint32_t)((p - base) + bit + 2);
-        uint32_t len = lineEnd - lineStart;
-        if (__builtin_expect(len > 65535, 0)) return -1;
-        oOff[lineIdx + 1] = lineEnd;
-        HANDLE_LINE_A(lineStart, len, lineIdx);
-        lineIdx++;
-        lineStart = lineEnd;
-      }
-#endif
-      p += 64;
-    }
-  } else {
-#ifdef USE_LEAN_SCAN_OLD
-    while (p + 80 <= end) {
-      __m256i c0 = _mm256_loadu_si256((const __m256i *)p);
-      __m256i c1 = _mm256_loadu_si256((const __m256i *)(p + 32));
-      if (__builtin_expect(_mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(c0, vQ), _mm256_cmpeq_epi8(c1, vQ))) != 0, 0)) break;
-      uint64_t mask = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(c0, vBS))
-                    | ((uint64_t)(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(c1, vBS)) << 32);
-      while (mask) {
-        uint32_t bit = (uint32_t)__builtin_ctzll(mask);
-        mask &= mask - 1;
-        if (__builtin_expect(p[bit + 1] != 'n', 0)) {
-          if (p[bit + 1] == 'r') continue;
-          return -1;
-        }
         if (__builtin_expect(lineIdx >= MAX_LINES, 0)) return -1;
         uint32_t lineEnd = (uint32_t)((p - base) + bit + 2);
         uint32_t len = lineEnd - lineStart;
@@ -1378,9 +1264,9 @@ static int64_t scan_old_avx2(uint32_t pos) {
       }
       p += 64;
     }
-#else
+  } else {
     const __m256i vN = _mm256_set1_epi8('n');
-    while (p + 80 <= end) {
+    while (p + 65 <= end) {
       __m256i c0 = _mm256_loadu_si256((const __m256i *)p);
       __m256i c1 = _mm256_loadu_si256((const __m256i *)(p + 32));
       __m256i n0 = _mm256_loadu_si256((const __m256i *)(p + 1));
@@ -1392,20 +1278,6 @@ static int64_t scan_old_avx2(uint32_t pos) {
       if (__builtin_expect(_mm256_movemask_epi8(_mm256_or_si256(bad0, bad1)) != 0, 0)) break;
 
       uint64_t mask = (uint32_t)_mm256_movemask_epi8(bs0) | ((uint64_t)(uint32_t)_mm256_movemask_epi8(bs1) << 32);
-#ifdef USE_HOIST_SCANA
-      if (__builtin_expect(lineIdx + 64 >= MAX_LINES, 0)) return -1;
-      while (mask) {
-        uint32_t bit = (uint32_t)__builtin_ctzll(mask);
-        mask &= mask - 1;
-        uint32_t lineEnd = (uint32_t)((p - base) + bit + 2);
-        uint32_t len = lineEnd - lineStart;
-        if (__builtin_expect(len > 65535, 0)) return -1;
-        oOff[lineIdx + 1] = lineEnd;
-        HANDLE_LINE_A(lineStart, len, lineIdx);
-        lineIdx++;
-        lineStart = lineEnd;
-      }
-#else
       while (mask) {
         uint32_t bit = (uint32_t)__builtin_ctzll(mask);
         mask &= mask - 1;
@@ -1418,21 +1290,14 @@ static int64_t scan_old_avx2(uint32_t pos) {
         lineIdx++;
         lineStart = lineEnd;
       }
-#endif
       p += 64;
     }
-#endif
   }
 
-  if ((USE_PIPE_PREF_VAL || USE_PIPE2_VAL) && hasPend >= 1) {
-    int _pid = intern_a_hashed(pendOff0, pendLen0, pendH0, pendIdx0, end);
+  if (USE_PIPE_PREF_VAL && hasPend) {
+    int _pid = intern_a_hashed(pendOff, pendLen, pendH, pendIdx, end);
     if (__builtin_expect(_pid < 0, 0)) return -1;
-    aA[pendIdx0] = (uint16_t)_pid;
-    if (USE_PIPE2_VAL && hasPend >= 2) {
-      int _pid1 = intern_a_hashed(pendOff1, pendLen1, pendH1, pendIdx1, end);
-      if (__builtin_expect(_pid1 < 0, 0)) return -1;
-      aA[pendIdx1] = (uint16_t)_pid1;
-    }
+    aA[pendIdx] = (uint16_t)_pid;
     hasPend = 0;
   }
 
@@ -1539,34 +1404,6 @@ done_eq_121:
           while (k < maxK && oP[k] <= matchedEnd) k++;
 
           if (k > 0) {
-#ifdef USE_FUSED16_SCANB
-            uint32_t *nP = new_off + j + 1;
-            const uint16_t *aId = arr_a + predA;
-            uint16_t *bId = arr_b + j;
-            __m256i vDelta = _mm256_set1_epi32((int32_t)delta);
-            uint32_t t = 0;
-            for (; t + 16 <= k; t += 16) {
-              _mm256_storeu_si256((__m256i *)(nP + t),     _mm256_add_epi32(_mm256_loadu_si256((const __m256i *)(oP + t)),     vDelta));
-              _mm256_storeu_si256((__m256i *)(nP + t + 8), _mm256_add_epi32(_mm256_loadu_si256((const __m256i *)(oP + t + 8)), vDelta));
-              _mm256_storeu_si256((__m256i *)(bId + t),    _mm256_loadu_si256((const __m256i *)(aId + t)));
-              for (uint32_t u = 0; u < 16; u += 4) {
-                uint32_t m = t + u;
-                uint16_t id0 = aId[m], id1 = aId[m + 1], id2 = aId[m + 2], id3 = aId[m + 3];
-                uint8_t f0 = flArr[id0]; psArr[id0] = (uint16_t)(j + m);     flArr[id0] = (uint8_t)(f0 | ((f0 & FL_B1) << 1) | FL_B1);
-                uint8_t f1 = flArr[id1]; psArr[id1] = (uint16_t)(j + m + 1); flArr[id1] = (uint8_t)(f1 | ((f1 & FL_B1) << 1) | FL_B1);
-                uint8_t f2 = flArr[id2]; psArr[id2] = (uint16_t)(j + m + 2); flArr[id2] = (uint8_t)(f2 | ((f2 & FL_B1) << 1) | FL_B1);
-                uint8_t f3 = flArr[id3]; psArr[id3] = (uint16_t)(j + m + 3); flArr[id3] = (uint8_t)(f3 | ((f3 & FL_B1) << 1) | FL_B1);
-              }
-            }
-            for (; t < k; t++) {
-              nP[t] = oP[t] + delta;
-              uint16_t id = aId[t];
-              bId[t] = id;
-              uint8_t fl = flArr[id];
-              psArr[id] = (uint16_t)(j + t);
-              flArr[id] = (uint8_t)(fl | ((fl & FL_B1) << 1) | FL_B1);
-            }
-#else
             uint32_t *nP = new_off + j + 1;
             __m256i vDelta = _mm256_set1_epi32((int32_t)delta);
             uint32_t t = 0;
@@ -1617,16 +1454,10 @@ done_eq_121:
             }
 #endif
 #endif
-#endif
             j += k; predA += k;
             p = base + old_off[predA] + delta;
             bufMask = 0;
-#ifdef USE_FAST_SCANB
-            if (__builtin_expect(predA >= aLim || *p == '"', 0)) continue;
-            goto at_mismatch_b;
-#else
             continue;
-#endif
           }
         } else {
           uint32_t mpos = (uint32_t)__builtin_ctz(~eqm0);
@@ -1661,21 +1492,10 @@ done_eq_121:
             }
           }
 #endif
-#ifdef USE_FAST_SCANB
-          goto at_mismatch_b;
-#endif
         }
       }
     }
 
-    int skipPredA = 0;
-    goto scan_mis_b;
-#ifdef USE_FAST_SCANB
-at_mismatch_b:
-    skipPredA = 1;
-#endif
-scan_mis_b:
-    (void)skipPredA;
     const uint8_t *q = p;
     if (bufMask && p >= bufBase && p < bufBase + 64) {
       uint64_t rem = bufMask >> (uint32_t)(p - bufBase);
@@ -1683,18 +1503,6 @@ scan_mis_b:
       else { q = bufBase + 64; bufMask = 0; }
     } else bufMask = 0;
 
-#ifdef USE_32B_MISB
-    if (!bufMask && q + 33 <= end) {
-      __m256i c0 = _mm256_loadu_si256((const __m256i *)q);
-      uint32_t m0 = (uint32_t)_mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(c0, vQ), _mm256_cmpeq_epi8(c0, vBS)));
-      while (m0) {
-        uint32_t b = (uint32_t)__builtin_ctz(m0);
-        if (q[b] == '"' || q[b + 1] != 'r') { q += b; goto got_q_32; }
-        m0 &= m0 - 1;
-      }
-      q += 32;
-    }
-#endif
     if (!bufMask) {
       if (isCRLF) {
         while (q + 65 <= end) {
@@ -1721,15 +1529,7 @@ scan_mis_b:
       }
     }
 
-#ifdef USE_32B_MISB
-got_q_32: ;
-#endif
     const uint8_t *lineEndPtr = NULL; int hasNL = 0;
-#ifdef USE_FAST_SCANB
-    if (__builtin_expect(q + 1 < end && *q == '\\' && q[1] == 'n', 1)) {
-      lineEndPtr = q + 2; hasNL = 1;
-    } else
-#endif
     while (q < end) {
       uint8_t ch = *q;
       if (ch == '"') { lineEndPtr = q; hasNL = 0; break; }
@@ -1748,16 +1548,7 @@ got_q_32: ;
     new_off[j + 1] = lineEnd;
 
     int matched = 0;
-#ifdef USE_FAST_SCANB
-    uint32_t cStart = predA + (uint32_t)skipPredA;
-    #ifdef USE_CAND3
-    for (uint32_t cand = cStart; cand <= predA + 2 && cand < oldN; cand++) {
-#else
-    for (uint32_t cand = cStart; cand <= predA + 1 && cand < oldN; cand++) {
-#endif
-#else
     for (uint32_t cand = predA; cand <= predA + 1 && cand < oldN; cand++) {
-#endif
       uint32_t ao = old_off[cand];
       if (old_off[cand + 1] - ao == lineLen && mem_eq_safe(base + ao, p, lineLen, end)) {
         uint16_t id = arr_a[cand]; arr_b[j] = id;
@@ -1767,30 +1558,9 @@ got_q_32: ;
       }
     }
     if (!matched) {
-#ifdef USE_STACK_S16B
-      int gotS16 = 0;
-      if (lineLen <= 16 && p + 16 <= end) {
-        __m128i _m = _mm_loadu_si128((const __m128i *)(MASK16_BYTES + 16 - lineLen));
-        __m128i _v = _mm_and_si128(_mm_loadu_si128((const __m128i *)p), _m);
-        uint32_t _s = (uint32_t)_mm_crc32_u64(lineLen, (uint64_t)_mm_cvtsi128_si64(_v)) & (S16_N - 1u);
-        if (W->u.w.p.scan.s16_len[_s] == (uint8_t)lineLen && _mm_movemask_epi8(_mm_cmpeq_epi8(_v, W->u.w.p.scan.s16_val[_s])) == 0xffff) {
-          uint16_t id = W->u.w.p.scan.s16_id[_s];
-          uint8_t fl = flArr[id];
-          if (fl == FL_A1) { predA = (uint32_t)psArr[id] + 1; psArr[id] = (uint16_t)j; flArr[id] = FL_UNIQ; }
-          else { psArr[id] = (uint16_t)j; flArr[id] = (uint8_t)(fl | ((fl & FL_B1) << 1) | FL_B1); }
-          arr_b[j] = id; gotS16 = 1;
-        }
-      }
-      if (!gotS16) {
-        int id = intern_b_avx2(lineOff, lineLen, j, &predA, end);
-        if (__builtin_expect(id < 0, 0)) return -1;
-        arr_b[j] = (uint16_t)id;
-      }
-#else
       int id = intern_b_avx2(lineOff, lineLen, j, &predA, end);
       if (__builtin_expect(id < 0, 0)) return -1;
       arr_b[j] = (uint16_t)id;
-#endif
     }
 
     j++; p = lineEndPtr;
@@ -1810,7 +1580,8 @@ static inline uint32_t hash32_sse2(const uint8_t *p, uint32_t len, const uint8_t
   } else if (p + 8 <= end) {
     __builtin_memcpy(&v0, p, 8); v0 = (v0 << ((8 - len) << 3)) ^ len;
   } else {
-    v0 = len; for (uint32_t i = 0; i < len; i++) v0 = (v0 << 8) ^ p[i];
+    v0 = 0; for (uint32_t i = 0; i < len; i++) v0 |= ((uint64_t)p[i] << (i << 3));
+    v0 = (v0 << ((8 - len) << 3)) ^ len;
   }
   return (uint32_t)((v0 * 0x9e3779b97f4a7c15ULL) >> 32);
 }
@@ -2023,7 +1794,6 @@ static inline const uint8_t *skip_ws(const uint8_t *p, const uint8_t *end) {
 
 __attribute__((optimize("Os")))
 static int run_all_cases(int useAvx2) {
-
   const uint8_t *base = g_in_base, *end = base + g_in_size;
   const uint8_t *p = skip_ws(base, end);
   if (p >= end || *p != '[') return -1;
@@ -2172,7 +1942,7 @@ static int run_all_cases(int useAvx2) {
   return -1;
 }
 
-__attribute__((optimize("Os"), target("no-avx,no-avx2,no-bmi,no-bmi2,no-popcnt,no-sse4.2")))
+__attribute__((optimize("Os")))
 static void resolve_env_paths(char **envp, const char **inOut, const char **outOut, char *inBuf, char *outBuf) {
   const char *inDir = NULL, *outDir = NULL;
   if (envp) {
@@ -2269,6 +2039,6 @@ static void init_entry(int argc, char **argv, char **envp) {
 #ifdef PGO_TRAIN_MAIN
 int main(void) { return 0; }
 #else
-__attribute__((visibility("default"), optimize("Os"), target("no-avx,no-avx2,no-bmi,no-bmi2,no-popcnt,no-sse4.2")))
+__attribute__((visibility("default"), optimize("Os")))
 void *napi_register_module_v1(void *env, void *exports) { (void)env; return exports; }
 #endif
